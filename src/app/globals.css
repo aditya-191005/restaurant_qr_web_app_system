@@ -1,26 +1,189 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+   #Restro Approved Colour System
+   ========================================================================== */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --restro-bg: #f7f7f5;
+  --restro-section: #ffffff;
+  --restro-card: #ffffff;
+  --restro-input: #f7f7f5;
+  --restro-primary: #f04427;
+  --restro-primary-hover: #d9381d;
+  --restro-secondary: #d98a24;
+  --restro-text: #20232b;
+  --restro-muted: #656873;
+  --restro-border: #e6e7eb;
+  --restro-border-strong: #cfd2da;
+
+  --restro-error: #dc2626;
+  --restro-error-bg: rgba(220, 38, 38, 0.08);
+  --restro-error-border: rgba(220, 38, 38, 0.32);
+  --restro-error-glow: rgba(220, 38, 38, 0.22);
+
+  --restro-success: #16a34a;
+  --restro-success-bg: rgba(22, 163, 74, 0.09);
+  --restro-success-border: rgba(22, 163, 74, 0.34);
+  --restro-success-glow: rgba(22, 163, 74, 0.34);
+
+  --restro-card-shadow:
+    0 1px 2px rgba(32, 35, 43, 0.04), 0 24px 56px -18px rgba(32, 35, 43, 0.12);
+
+  color-scheme: light;
+}
+
+.dark {
+  --restro-bg: #0f1115;
+  --restro-section: #151922;
+  --restro-card: #1b1f2a;
+  --restro-input: #151922;
+  --restro-primary: #ff4d2d;
+  --restro-primary-hover: #ff6246;
+  --restro-secondary: #ffb347;
+  --restro-text: #f5f5f5;
+  --restro-muted: #a1a1aa;
+  --restro-border: #2b303d;
+  --restro-border-strong: #3d4456;
+
+  --restro-error: #ef4444;
+  --restro-error-bg: rgba(239, 68, 68, 0.12);
+  --restro-error-border: rgba(239, 68, 68, 0.4);
+  --restro-error-glow: rgba(239, 68, 68, 0.32);
+
+  --restro-success: #22c55e;
+  --restro-success-bg: rgba(34, 197, 94, 0.12);
+  --restro-success-border: rgba(34, 197, 94, 0.38);
+  --restro-success-glow: rgba(34, 197, 94, 0.42);
+
+  --restro-card-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.32), 0 30px 68px -18px rgba(0, 0, 0, 0.65);
+
+  color-scheme: dark;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-bg: var(--restro-bg);
+  --color-section: var(--restro-section);
+  --color-card: var(--restro-card);
+  --color-input-surface: var(--restro-input);
+  --color-primary: var(--restro-primary);
+  --color-primary-hover: var(--restro-primary-hover);
+  --color-secondary: var(--restro-secondary);
+  --color-ink: var(--restro-text);
+  --color-muted: var(--restro-muted);
+  --color-border: var(--restro-border);
+  --color-border-strong: var(--restro-border-strong);
+
+  --color-error: var(--restro-error);
+  --color-error-bg: var(--restro-error-bg);
+  --color-error-border: var(--restro-error-border);
+
+  --color-success: var(--restro-success);
+  --color-success-bg: var(--restro-success-bg);
+  --color-success-border: var(--restro-success-border);
+
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-heading: var(--font-outfit), ui-sans-serif, system-ui, sans-serif;
+  --font-mono:
+    var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html,
+body {
+  height: 100%;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--restro-bg);
+  color: var(--restro-text);
+  font-family: var(--font-sans);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ==========================================================================
+   Circular Expanding Theme Reveal (View Transitions API)
+   ========================================================================== */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
+@keyframes restro-theme-circle-reveal {
+  from {
+    clip-path: circle(
+      0px at var(--theme-reveal-x, 50%) var(--theme-reveal-y, 50%)
+    );
+  }
+  to {
+    clip-path: circle(
+      var(--theme-reveal-radius, 150vmax) at var(--theme-reveal-x, 50%)
+        var(--theme-reveal-y, 50%)
+    );
+  }
+}
+
+html.theme-transitioning::view-transition-new(root) {
+  animation: restro-theme-circle-reveal 640ms cubic-bezier(0.22, 1, 0.36, 1)
+    both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.theme-transitioning::view-transition-new(root) {
+    animation: none;
+  }
+}
+
+/* ==========================================================================
+   Browser Autofill Styling & Detection Hooks (Email & Password Inputs)
+   ========================================================================== */
+@keyframes restro-autofill-start {
+  from {
+    opacity: 0.999;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes restro-autofill-cancel {
+  from {
+    opacity: 0.999;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.restro-underline-input:not(:-webkit-autofill) {
+  animation-name: restro-autofill-cancel;
+  animation-duration: 1ms;
+}
+
+.restro-underline-input:-webkit-autofill,
+.restro-underline-input:-webkit-autofill:hover,
+.restro-underline-input:-webkit-autofill:focus,
+.restro-underline-input:-webkit-autofill:active,
+.restro-underline-input:autofill {
+  animation-name: restro-autofill-start;
+  animation-duration: 1ms;
+  -webkit-text-fill-color: var(--restro-text);
+  caret-color: var(--restro-primary);
+  -webkit-box-shadow: 0 0 0 1000px var(--restro-card) inset;
+  box-shadow: 0 0 0 1000px var(--restro-card) inset;
+  transition:
+    background-color 9999s ease-out 0s,
+    color 9999s ease-out 0s;
 }

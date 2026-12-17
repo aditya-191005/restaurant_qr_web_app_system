@@ -6,12 +6,20 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "bootstrap:admin": "node src/scripts/bootstrap-admin.ts",
+    "test": "node --test src/lib/reception/domain.test.ts src/lib/kitchen/domain.test.ts src/lib/admin/domain.test.ts src/lib/ui/toast-store.test.ts src/lib/qr/table-qr.test.ts src/lib/auth/phase3.test.ts src/lib/auth/phase3-1.test.ts src/lib/auth/phase3-2.test.ts src/lib/firestore/phase4a.test.ts src/lib/firestore/phase4c-tables.test.ts src/lib/firestore/phase4d-menu.test.ts src/lib/firestore/phase4d-1.test.ts src/lib/payments/phase4d-2.test.ts src/lib/firestore/phase4e-staff.test.ts src/lib/firestore/phase5a-reception.test.ts src/lib/firestore/phase5b-kitchen.test.ts src/lib/firestore/phase5c-customer.test.ts src/lib/firestore/rules.test.ts"
   },
   "dependencies": {
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
+    "lucide-react": "^1.93.0",
+    "motion": "^15.0.3",
     "next": "16.5.2",
+    "qrcode.react": "^4.2.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",

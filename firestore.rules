@@ -1,0 +1,99 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isActiveStaff() {
+      return request.auth != null
+        && request.auth.token.status == 'active'
+        && request.auth.token.role in ['admin', 'reception', 'kitchen'];
+    }
+
+    function inBranch(restaurantId, branchId) {
+      return isActiveStaff()
+        && request.auth.token.restaurantId == restaurantId
+        && request.auth.token.branchId == branchId;
+    }
+
+    function hasRole(roles) {
+      return request.auth.token.role in roles;
+    }
+
+    match /restaurants/{restaurantId} {
+      allow read: if isActiveStaff()
+        && request.auth.token.restaurantId == restaurantId;
+      allow write: if false;
+
+      match /branches/{branchId} {
+        allow read: if inBranch(restaurantId, branchId);
+        allow write: if false;
+
+        match /staff/{staffId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && (hasRole(['admin']) || request.auth.token.staffId == staffId);
+          allow write: if false;
+        }
+
+        match /tables/{tableId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && hasRole(['admin', 'reception']);
+          allow write: if false;
+        }
+
+        match /tableSessions/{sessionId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && hasRole(['admin', 'reception']);
+          allow write: if false;
+        }
+
+        match /combinedGroups/{groupId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && hasRole(['admin', 'reception']);
+          allow write: if false;
+        }
+
+        match /menuCategories/{categoryId} {
+          allow read: if inBranch(restaurantId, branchId);
+          allow write: if false;
+        }
+
+        match /menuItems/{itemId} {
+          allow read: if inBranch(restaurantId, branchId);
+          allow write: if false;
+        }
+
+        match /orders/{orderId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && hasRole(['admin', 'reception', 'kitchen']);
+          allow write: if false;
+        }
+
+        match /bills/{billId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && hasRole(['admin', 'reception']);
+          allow write: if false;
+
+          match /payments/{paymentId} {
+            allow read: if inBranch(restaurantId, branchId)
+              && hasRole(['admin', 'reception']);
+            allow write: if false;
+          }
+        }
+
+        match /notifications/{notificationId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && hasRole(['admin', 'reception']);
+          allow write: if false;
+        }
+
+        match /auditLogs/{logId} {
+          allow read: if inBranch(restaurantId, branchId)
+            && hasRole(['admin']);
+          allow write: if false;
+        }
+
+        match /idempotency/{key} {
+          allow read, write: if false;
+        }
+      }
+    }
+  }
+}
