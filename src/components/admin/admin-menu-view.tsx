@@ -19,6 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useAdminContext } from "@/components/admin/admin-shell";
+import { DishImage } from "@/components/ui/dish-image";
 import { cn } from "@/lib/cn";
 import { formatINR } from "@/lib/currency";
 import {
@@ -529,14 +530,12 @@ export function AdminMenuView() {
                   </span>
                 </div>
 
-                {dish.imageUrl ? (
-                  /* eslint-disable-next-line @next/next/no-img-element */
-                  <img
-                    src={dish.imageUrl}
-                    alt={dish.name}
-                    className="mt-3 h-32 w-full rounded-xl border border-border object-cover"
-                  />
-                ) : null}
+                <DishImage
+                  src={dish.imageUrl}
+                  alt={dish.name}
+                  fit="cover"
+                  className="mt-3 rounded-xl border border-border"
+                />
 
                 <p className="mt-2.5 line-clamp-2 text-xs leading-relaxed text-muted">
                   {dish.description || "No description provided."}
@@ -767,6 +766,12 @@ export function AdminMenuView() {
                   accept="image/*"
                   onChange={handleImageUpload}
                   className="mt-2 block w-full text-xs text-muted file:mr-3 file:rounded-lg file:border-0 file:bg-section file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-ink"
+                />
+                <DishImage
+                  src={dishImageUrl}
+                  alt={dishName.trim() || "Dish preview"}
+                  fit="contain"
+                  className="mt-2.5 rounded-xl border border-border bg-bg"
                 />
               </div>
 

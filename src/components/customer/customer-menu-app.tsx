@@ -27,6 +27,7 @@ import {
 } from "react";
 import { BrandMark } from "@/components/auth/brand-mark";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { DishImage } from "@/components/ui/dish-image";
 import { cn } from "@/lib/cn";
 import { formatINR } from "@/lib/currency";
 import {
@@ -900,13 +901,11 @@ export function CustomerMenuApp() {
                       key={item.id}
                       className="flex flex-col self-start overflow-hidden rounded-2xl border border-border bg-card shadow-xs transition hover:border-primary/40"
                     >
-                      {item.imageUrl ? (
-                        <img
-                          src={item.imageUrl}
-                          alt={item.name}
-                          className="h-36 w-full object-cover"
-                        />
-                      ) : null}
+                      <DishImage
+                        src={item.imageUrl}
+                        alt={item.name}
+                        fit="cover"
+                      />
                       <div className="flex items-start justify-between gap-3 p-3.5">
                         <div className="min-w-0 flex-1">
                           <h2 className="font-heading text-base font-bold leading-snug text-ink">

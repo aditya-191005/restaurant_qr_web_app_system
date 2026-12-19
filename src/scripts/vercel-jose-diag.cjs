@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
 /* Temporary build-time diagnostic for Vercel jose/jwks-rsa resolution */
 const { execSync } = require("node:child_process");
 const path = require("node:path");
