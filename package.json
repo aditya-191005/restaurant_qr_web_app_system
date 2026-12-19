@@ -33,7 +33,7 @@
   },
   "overrides": {
     "jwks-rsa": {
-      "jose": "^5.10.0"
+      "jose": "4.15.9"
     }
   }
 }
