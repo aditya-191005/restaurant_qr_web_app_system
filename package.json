@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "node src/scripts/vercel-jose-diag.cjs && next build",
     "start": "next start",
     "lint": "eslint",
     "bootstrap:admin": "node src/scripts/bootstrap-admin.ts",
