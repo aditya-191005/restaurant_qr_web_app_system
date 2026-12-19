@@ -904,7 +904,7 @@ export function CustomerMenuApp() {
                       <DishImage
                         src={item.imageUrl}
                         alt={item.name}
-                        fit="cover"
+                        fit="contain"
                       />
                       <div className="flex items-start justify-between gap-3 p-3.5">
                         <div className="min-w-0 flex-1">

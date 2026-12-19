@@ -533,7 +533,7 @@ export function AdminMenuView() {
                 <DishImage
                   src={dish.imageUrl}
                   alt={dish.name}
-                  fit="cover"
+                  fit="contain"
                   className="mt-3 rounded-xl border border-border"
                 />
 

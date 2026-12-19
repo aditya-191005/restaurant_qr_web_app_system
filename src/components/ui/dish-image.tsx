@@ -18,7 +18,7 @@ interface DishImageProps {
 export function DishImage({
   src,
   alt,
-  fit = "cover",
+  fit = "contain",
   className,
 }: DishImageProps) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
@@ -51,7 +51,7 @@ export function DishImage({
           decoding="async"
           onError={() => setFailedSrc(trimmed)}
           className={cn(
-            "block h-full w-full",
+            "block h-full w-full object-center",
             fit === "contain" ? "object-contain p-1.5" : "object-cover",
           )}
         />
