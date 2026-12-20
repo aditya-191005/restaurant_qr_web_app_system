@@ -2,14 +2,22 @@
 
 import {
   AlertCircle,
-  CreditCard,
+  Banknote,
+  CheckCircle2,
+  ExternalLink,
   Layers,
+  Loader2,
+  MessageCircle,
   Plus,
+  Printer,
+  QrCode,
   Receipt,
+  RefreshCw,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useRef, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { formatINR } from "@/lib/currency";
 import { computeOrderTotals } from "@/lib/reception/domain";
 import { cn } from "@/lib/cn";
@@ -29,7 +37,6 @@ interface BillSidebarProps {
     itemName: string;
     qty: number;
   }) => Promise<boolean>;
-  onGenerateBill?: (orderId: string) => Promise<boolean>;
   onApplyDiscount: (
     orderId: string,
     discountAmount: number,
@@ -40,6 +47,24 @@ interface BillSidebarProps {
     amountRupees?: number,
     idempotencyKey?: string,
   ) => Promise<boolean>;
+  onInitiateOnlinePayment?: (input: {
+    orderId: string;
+    delivery: "whatsapp" | "print";
+    whatsappNumber?: string;
+    idempotencyKey?: string;
+  }) => Promise<{
+    billId: string;
+    paymentId: string;
+    amountPaise: number;
+    upiUri: string;
+    paymentUrl: string;
+  } | null>;
+  onVerifyOnlinePayment?: (
+    billId: string,
+    paymentId: string,
+  ) => Promise<{
+    paymentStatus: "pending" | "succeeded" | "failed" | "expired";
+  } | null>;
 }
 
 export function BillSidebar({
@@ -48,25 +73,39 @@ export function BillSidebar({
   onClose,
   isMutating,
   onAddOrderItem,
-  onGenerateBill,
   onApplyDiscount,
   onSettleBill,
+  onInitiateOnlinePayment,
+  onVerifyOnlinePayment,
 }: BillSidebarProps) {
   const [selectedMenuItemId, setSelectedMenuItemId] = useState("");
   const [itemQty, setItemQty] = useState("1");
-  const [paymentDraft, setPaymentDraft] = useState<{
-    orderId: string;
-    value: string;
-  } | null>(null);
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [discountDraft, setDiscountDraft] = useState<{
     orderId: string;
     value: string;
   } | null>(null);
   const [discountError, setDiscountError] = useState<string | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<"card" | "cash" | "upi">(
-    "cash",
+  const [deliveryMethod, setDeliveryMethod] = useState<"whatsapp" | "print">(
+    "print",
   );
+  const [whatsappDigits, setWhatsappDigits] = useState("");
+  const [paymentMode, setPaymentMode] = useState<"cash" | "online">("cash");
+  const [cashConfirmed, setCashConfirmed] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
+  const [paymentNotice, setPaymentNotice] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
+  const [pendingOnline, setPendingOnline] = useState<{
+    orderId: string;
+    billId: string;
+    paymentId: string;
+    amountPaise: number;
+    upiUri: string;
+    paymentUrl: string;
+  } | null>(null);
   const idempotencyAttemptRef = useRef<{
     signature: string;
     key: string;
@@ -86,6 +125,63 @@ export function BillSidebar({
   const activeOrder = activeOrderId
     ? state.orders.find((o) => o.id === activeOrderId)
     : undefined;
+
+  const activePending = useMemo(() => {
+    if (!activeOrder || activeOrder.paid) return null;
+    if (pendingOnline && pendingOnline.orderId === activeOrder.id) {
+      return pendingOnline;
+    }
+    if (activeOrder.pendingPayment) {
+      return {
+        orderId: activeOrder.id,
+        billId: activeOrder.pendingPayment.billId,
+        paymentId: activeOrder.pendingPayment.paymentId,
+        amountPaise: activeOrder.pendingPayment.amountPaise,
+        upiUri:
+          activeOrder.pendingPayment.upiUri ??
+          activeOrder.pendingPayment.paymentUrl ??
+          "",
+        paymentUrl: activeOrder.pendingPayment.paymentUrl ?? "",
+      };
+    }
+    return null;
+  }, [activeOrder, pendingOnline]);
+
+  useEffect(() => {
+    if (!activePending || !onVerifyOnlinePayment || activeOrder?.paid) return;
+    let cancelled = false;
+    const interval = window.setInterval(async () => {
+      if (cancelled) return;
+      const res = await onVerifyOnlinePayment(
+        activePending.billId,
+        activePending.paymentId,
+      );
+      if (cancelled || !res) return;
+      if (res.paymentStatus === "succeeded") {
+        setPendingOnline(null);
+        setPaymentNotice({
+          kind: "success",
+          message: "Online payment verified and table released.",
+        });
+      } else if (
+        res.paymentStatus === "failed" ||
+        res.paymentStatus === "expired"
+      ) {
+        setPendingOnline(null);
+        setPaymentNotice({
+          kind: "error",
+          message:
+            res.paymentStatus === "expired"
+              ? "Payment link expired. Generate a new payment link or collect Cash."
+              : "Online payment failed. Retry or collect Cash.",
+        });
+      }
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [activePending, activeOrder?.paid, onVerifyOnlinePayment]);
 
   const persistedDiscount = activeOrder?.discountAmount ?? 0;
   const activeOrderKey = activeOrder?.id ?? "";
@@ -125,13 +221,6 @@ export function BillSidebar({
     activeOrder?.remainingAmount !== undefined
       ? activeOrder.remainingAmount
       : Math.max(0, totals.finalTotal - paidAmount);
-
-  const paymentAmountInput =
-    paymentDraft && paymentDraft.orderId === activeOrderKey
-      ? paymentDraft.value
-      : remainingAmount > 0
-        ? String(remainingAmount)
-        : "";
 
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -175,53 +264,34 @@ export function BillSidebar({
     }
   };
 
-  const handleSettle = async () => {
-    if (!activeOrder) return;
-    const parsedAmount = Number(paymentAmountInput);
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      setPaymentError("Enter a payment amount greater than ₹0.");
-      return;
-    }
-    if (parsedAmount > remainingAmount + 0.001) {
-      setPaymentError(
-        `Payment cannot exceed remaining balance (${formatINR(remainingAmount)}).`,
+  const busy = isMutating || isSubmitting;
+
+  const renderQrGraphic = (value: string, size: number) => {
+    if (value.startsWith("data:image/")) {
+      return (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={value}
+          alt="Dynamic UPI Payment QR Code"
+          width={size}
+          height={size}
+          className="block rounded"
+        />
       );
-      return;
     }
-    setPaymentError(null);
-    const isFullSettlement = parsedAmount >= remainingAmount - 0.001;
-    const signature = `${activeOrder.id}:${paymentMethod}:${isFullSettlement ? "full" : parsedAmount}`;
-    if (idempotencyAttemptRef.current?.signature !== signature) {
-      idempotencyAttemptRef.current = {
-        signature,
-        key: `idem_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
-      };
-    }
-    const idempotencyKey = idempotencyAttemptRef.current.key;
-    const ok = await onSettleBill(
-      activeOrder.id,
-      paymentMethod,
-      isFullSettlement ? undefined : parsedAmount,
-      idempotencyKey,
-    );
-    if (ok) {
-      idempotencyAttemptRef.current = null;
-      setPaymentDraft(null);
-      if (paymentMethod === "cash" && isFullSettlement) {
-        onClose();
-      }
-    }
+    return <QRCodeSVG value={value} size={size} />;
   };
 
   return (
-    <AnimatePresence>
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        onClick={onClose}
-        className="fixed inset-0 z-50 flex justify-end bg-black/35"
-      >
+    <>
+      <AnimatePresence>
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          onClick={onClose}
+          className="fixed inset-0 z-50 flex justify-end bg-black/35 print:hidden"
+        >
         <motion.aside
           aria-label={`Bill for ${title}`}
           initial={{ x: "100%" }}
@@ -499,65 +569,386 @@ export function BillSidebar({
               ) : null}
             </dl>
 
-            {activeOrder && !activeOrder.billId && onGenerateBill ? (
-              <button
-                type="button"
-                disabled={isMutating || activeOrder.items.length === 0}
-                onClick={() => void onGenerateBill(activeOrder.id)}
-                className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl border border-border bg-bg text-xs font-semibold text-ink hover:border-primary/60 disabled:opacity-50"
-              >
-                <Receipt className="h-3.5 w-3.5 text-primary" />
-                <span>Generate Official Bill</span>
-              </button>
-            ) : null}
-
             {activeOrder && !activeOrder.paid ? (
-              <div className="space-y-2.5">
-                <div className="grid grid-cols-3 gap-1.5">
-                  {(["card", "cash", "upi"] as const).map((method) => (
+              <div className="space-y-3">
+                {/* WhatsApp Number Input (+91 prefix) */}
+                <div>
+                  <label
+                    htmlFor="bill-whatsapp-input"
+                    className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-muted"
+                  >
+                    Customer WhatsApp
+                  </label>
+                  <div className="flex items-center overflow-hidden rounded-xl border border-border bg-bg focus-within:border-primary">
+                    <span className="border-r border-border bg-card px-2.5 py-2 text-xs font-semibold text-muted">
+                      +91
+                    </span>
+                    <input
+                      id="bill-whatsapp-input"
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      value={whatsappDigits}
+                      onChange={(e) => {
+                        setWhatsappDigits(
+                          e.target.value.replace(/\D/g, "").slice(0, 10),
+                        );
+                        if (paymentError) setPaymentError(null);
+                      }}
+                      placeholder="10-digit mobile number"
+                      className="h-9 flex-1 bg-transparent px-3 text-xs text-ink placeholder:text-muted/65 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Bill Delivery Options */}
+                <div>
+                  <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                    Bill Delivery
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
                     <button
-                      key={method}
                       type="button"
-                      onClick={() => setPaymentMethod(method)}
+                      onClick={() => setDeliveryMethod("whatsapp")}
                       className={cn(
-                        "rounded-lg border py-1.5 text-xs font-semibold uppercase transition-colors",
-                        paymentMethod === method
+                        "inline-flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-semibold transition-colors",
+                        deliveryMethod === "whatsapp"
                           ? "border-primary bg-primary/12 text-primary"
                           : "border-border bg-bg text-muted hover:text-ink",
                       )}
                     >
-                      {method}
+                      <MessageCircle className="h-3.5 w-3.5" />
+                      WhatsApp
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMethod("print")}
+                      className={cn(
+                        "inline-flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-semibold transition-colors",
+                        deliveryMethod === "print"
+                          ? "border-primary bg-primary/12 text-primary"
+                          : "border-border bg-bg text-muted hover:text-ink",
+                      )}
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                      Print
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={1}
-                    step="0.01"
-                    aria-label="Payment amount in INR"
-                    value={paymentAmountInput}
-                    onChange={(e) => {
-                      setPaymentDraft({
-                        orderId: activeOrderKey,
-                        value: e.target.value,
-                      });
-                      if (paymentError) setPaymentError(null);
-                    }}
-                    className="h-10 w-32 rounded-xl border border-border bg-bg px-3 text-xs font-semibold tabular-nums text-ink focus:border-primary focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    disabled={isMutating || remainingAmount <= 0}
-                    onClick={handleSettle}
-                    className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-3 text-xs font-semibold text-white shadow-sm hover:bg-primary-hover disabled:opacity-50"
+
+                {/* Payment Options */}
+                <div>
+                  <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-muted">
+                    Payment Method
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentMode("cash");
+                        setPaymentError(null);
+                      }}
+                      className={cn(
+                        "inline-flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-semibold transition-colors",
+                        paymentMode === "cash"
+                          ? "border-primary bg-primary/12 text-primary"
+                          : "border-border bg-bg text-muted hover:text-ink",
+                      )}
+                    >
+                      <Banknote className="h-3.5 w-3.5" />
+                      Cash
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentMode("online");
+                        setPaymentError(null);
+                      }}
+                      className={cn(
+                        "inline-flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-semibold transition-colors",
+                        paymentMode === "online"
+                          ? "border-primary bg-primary/12 text-primary"
+                          : "border-border bg-bg text-muted hover:text-ink",
+                      )}
+                    >
+                      <QrCode className="h-3.5 w-3.5" />
+                      Online / UPI
+                    </button>
+                  </div>
+                </div>
+
+                {paymentMode === "cash" ? (
+                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-bg px-3 py-2 text-xs text-ink">
+                    <input
+                      type="checkbox"
+                      checked={cashConfirmed}
+                      onChange={(e) => {
+                        setCashConfirmed(e.target.checked);
+                        if (paymentError) setPaymentError(null);
+                      }}
+                      className="h-3.5 w-3.5 accent-primary"
+                    />
+                    <span>I confirm cash of {formatINR(remainingAmount)} has been received</span>
+                  </label>
+                ) : null}
+
+                {activePending ? (
+                  <div className="space-y-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                    <div className="flex items-center justify-between font-semibold text-amber-600 dark:text-amber-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Awaiting Verified Gateway Payment
+                      </span>
+                      <span className="tabular-nums">
+                        {formatINR(activePending.amountPaise / 100)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-muted">
+                      Bill {activePending.billId} · Payment{" "}
+                      {activePending.paymentId}. Table stays occupied and will
+                      release automatically once gateway confirmation arrives.
+                    </p>
+                    <div className="flex items-center gap-3 pt-1">
+                      <div className="shrink-0 rounded-lg bg-white p-1.5 shadow-xs">
+                        {renderQrGraphic(
+                          activePending.upiUri || activePending.paymentUrl,
+                          84,
+                        )}
+                      </div>
+                      <div className="flex flex-1 flex-col gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => window.print()}
+                          className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 text-[11px] font-semibold text-ink hover:border-primary/50"
+                        >
+                          <Printer className="h-3 w-3" />
+                          Print Bill &amp; QR
+                        </button>
+                        {whatsappDigits.length === 10 &&
+                        activePending.paymentUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const msg = encodeURIComponent(
+                                `Mise Restaurant Bill (${title}): ${formatINR(activePending.amountPaise / 100)}. Pay securely here: ${activePending.paymentUrl}`,
+                              );
+                              window.open(
+                                `https://wa.me/91${whatsappDigits}?text=${msg}`,
+                                "_blank",
+                                "noopener,noreferrer",
+                              );
+                            }}
+                            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 text-[11px] font-semibold text-ink hover:border-primary/50"
+                          >
+                            <MessageCircle className="h-3 w-3" />
+                            Send via WhatsApp
+                          </button>
+                        ) : null}
+                        {activePending.paymentUrl ? (
+                          <a
+                            href={activePending.paymentUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-primary/40 bg-primary/10 px-2.5 text-[11px] font-semibold text-primary hover:bg-primary/15"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open Payment Link
+                          </a>
+                        ) : null}
+                        {onVerifyOnlinePayment ? (
+                          <button
+                            type="button"
+                            disabled={isCheckingStatus || busy}
+                            onClick={async () => {
+                              setIsCheckingStatus(true);
+                              setPaymentError(null);
+                              try {
+                                const res = await onVerifyOnlinePayment(
+                                  activePending.billId,
+                                  activePending.paymentId,
+                                );
+                                if (!res) {
+                                  setPaymentNotice({
+                                    kind: "error",
+                                    message:
+                                      "Unable to reach gateway to verify status. Try again.",
+                                  });
+                                } else if (res.paymentStatus === "pending") {
+                                  setPaymentNotice({
+                                    kind: "error",
+                                    message:
+                                      "Payment is still pending confirmation at the gateway.",
+                                  });
+                                } else if (
+                                  res.paymentStatus === "failed" ||
+                                  res.paymentStatus === "expired"
+                                ) {
+                                  setPendingOnline(null);
+                                  setPaymentNotice({
+                                    kind: "error",
+                                    message:
+                                      res.paymentStatus === "expired"
+                                        ? "Payment link expired. Generate a new payment link or collect Cash."
+                                        : "Online payment failed. Retry or collect Cash.",
+                                  });
+                                }
+                              } finally {
+                                setIsCheckingStatus(false);
+                              }
+                            }}
+                            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 text-[11px] font-semibold text-ink hover:border-primary/50 disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={cn(
+                                "h-3 w-3",
+                                isCheckingStatus && "animate-spin",
+                              )}
+                            />
+                            Check Payment Status
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                {paymentNotice ? (
+                  <div
+                    role="status"
+                    className={cn(
+                      "flex items-start gap-2 rounded-lg border px-3 py-2 text-[11px] font-medium",
+                      paymentNotice.kind === "success"
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                        : "border-error/40 bg-error/10 text-error",
+                    )}
                   >
-                    <CreditCard className="h-4 w-4" />
-                    <span>
-                      Pay ({formatINR(Number(paymentAmountInput) || 0)})
-                    </span>
-                  </button>
-                </div>
+                    {paymentNotice.kind === "success" ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>{paymentNotice.message}</span>
+                  </div>
+                ) : null}
+
+                <button
+                  type="button"
+                  disabled={
+                    busy ||
+                    remainingAmount <= 0 ||
+                    (paymentMode === "cash" && !cashConfirmed) ||
+                    (paymentMode === "online" && Boolean(activePending))
+                  }
+                  onClick={async () => {
+                    if (!activeOrder || busy) return;
+                    setPaymentError(null);
+                    setPaymentNotice(null);
+
+                    if (
+                      deliveryMethod === "whatsapp" &&
+                      whatsappDigits.length !== 10
+                    ) {
+                      setPaymentError(
+                        "Enter a valid 10-digit WhatsApp number (+91).",
+                      );
+                      return;
+                    }
+                    const sig = `${activeOrder.id}:${paymentMode}:${remainingAmount}`;
+                    const attempt = idempotencyAttemptRef.current;
+                    const idempotencyKey =
+                      attempt && attempt.signature === sig
+                        ? attempt.key
+                        : `idem_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+                    idempotencyAttemptRef.current = {
+                      signature: sig,
+                      key: idempotencyKey,
+                    };
+
+                    setIsSubmitting(true);
+                    try {
+                      if (paymentMode === "cash") {
+                        const ok = await onSettleBill(
+                          activeOrder.id,
+                          "cash",
+                          undefined,
+                          idempotencyKey,
+                        );
+                        if (ok) {
+                          setPaymentNotice({
+                            kind: "success",
+                            message: "Cash payment recorded and table released.",
+                          });
+                          if (deliveryMethod === "print") {
+                            window.print();
+                          } else if (
+                            deliveryMethod === "whatsapp" &&
+                            whatsappDigits.length === 10
+                          ) {
+                            const msg = encodeURIComponent(
+                              `Thank you for dining at Mise! Your bill for ${title} (${formatINR(totals.finalTotal)}) has been paid via Cash.`,
+                            );
+                            window.open(
+                              `https://wa.me/91${whatsappDigits}?text=${msg}`,
+                              "_blank",
+                              "noopener,noreferrer",
+                            );
+                          }
+                          idempotencyAttemptRef.current = null;
+                          setCashConfirmed(false);
+                        }
+                        return;
+                      }
+
+                      if (onInitiateOnlinePayment) {
+                        const res = await onInitiateOnlinePayment({
+                          orderId: activeOrder.id,
+                          delivery: deliveryMethod,
+                          whatsappNumber: whatsappDigits || undefined,
+                          idempotencyKey,
+                        });
+                        if (res) {
+                          setPendingOnline({
+                            orderId: activeOrder.id,
+                            ...res,
+                          });
+                          idempotencyAttemptRef.current = null;
+                          if (deliveryMethod === "print") {
+                            window.setTimeout(() => window.print(), 150);
+                          } else if (
+                            deliveryMethod === "whatsapp" &&
+                            whatsappDigits.length === 10
+                          ) {
+                            const msg = encodeURIComponent(
+                              `Mise Restaurant Bill (${title}): ${formatINR(res.amountPaise / 100)}. Pay securely here: ${res.paymentUrl}`,
+                            );
+                            window.open(
+                              `https://wa.me/91${whatsappDigits}?text=${msg}`,
+                              "_blank",
+                              "noopener,noreferrer",
+                            );
+                          }
+                        }
+                      }
+                    } finally {
+                      setIsSubmitting(false);
+                    }
+                  }}
+                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 text-xs font-semibold text-white shadow-sm hover:bg-primary-hover disabled:opacity-50"
+                >
+                  {busy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4" />
+                  )}
+                  <span>
+                    {busy
+                      ? paymentMode === "cash"
+                        ? "Recording Cash & Releasing Table..."
+                        : "Creating Gateway Payment..."
+                      : "Process Payment & Release Table"}
+                  </span>
+                </button>
+
                 {paymentError ? (
                   <p
                     role="alert"
@@ -572,5 +963,130 @@ export function BillSidebar({
         </motion.aside>
       </motion.div>
     </AnimatePresence>
+
+    {/* Dedicated Printable Receipt Sheet */}
+    <section
+      id="printable-bill-sheet"
+      aria-hidden="true"
+      className="hidden print:block mx-auto max-w-md bg-white p-6 text-black"
+    >
+      <div className="border-b border-gray-300 pb-3 text-center">
+        <h1 className="text-lg font-bold tracking-tight">Mise Restaurant</h1>
+        <p className="text-xs text-gray-600">Official Tax Invoice &amp; Bill</p>
+      </div>
+
+      <div className="mt-3 space-y-1 border-b border-gray-300 pb-3 text-xs">
+        <div className="flex justify-between">
+          <span className="text-gray-600">Table / Group:</span>
+          <span className="font-semibold">{title}</span>
+        </div>
+        {activeOrder ? (
+          <div className="flex justify-between">
+            <span className="text-gray-600">Order:</span>
+            <span className="font-semibold">{activeOrder.orderNumber}</span>
+          </div>
+        ) : null}
+        {activePending || activeOrder?.billId ? (
+          <div className="flex justify-between">
+            <span className="text-gray-600">Bill ID:</span>
+            <span className="font-mono text-[11px]">
+              {activePending?.billId ?? activeOrder?.billId}
+            </span>
+          </div>
+        ) : null}
+        <div className="flex justify-between">
+          <span className="text-gray-600">Date:</span>
+          <span>{new Date().toLocaleString("en-IN")}</span>
+        </div>
+      </div>
+
+      {activeOrder && activeOrder.items.length > 0 ? (
+        <table className="mt-3 w-full border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-gray-300 text-left text-[11px] text-gray-600">
+              <th className="py-1.5">Item</th>
+              <th className="py-1.5 text-right">Qty</th>
+              <th className="py-1.5 text-right">Rate</th>
+              <th className="py-1.5 text-right">Amt</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-200">
+            {activeOrder.items.map((item) => (
+              <tr key={item.id}>
+                <td className="py-1.5 pr-2 font-medium">{item.name}</td>
+                <td className="py-1.5 text-right tabular-nums">{item.qty}</td>
+                <td className="py-1.5 text-right tabular-nums">
+                  {formatINR(item.price)}
+                </td>
+                <td className="py-1.5 text-right font-semibold tabular-nums">
+                  {formatINR(item.qty * item.price)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+
+      <dl className="mt-3 space-y-1 border-t border-gray-300 pt-3 text-xs">
+        <div className="flex justify-between">
+          <dt className="text-gray-600">Subtotal</dt>
+          <dd className="tabular-nums">{formatINR(totals.subtotal)}</dd>
+        </div>
+        <div className="flex justify-between">
+          <dt className="text-gray-600">
+            Taxes ({(totals.taxRate * 100).toFixed(1)}%)
+          </dt>
+          <dd className="tabular-nums">{formatINR(totals.taxAmount)}</dd>
+        </div>
+        {totals.discountAmount > 0 ? (
+          <div className="flex justify-between">
+            <dt className="text-gray-600">Discount</dt>
+            <dd className="tabular-nums">-{formatINR(totals.discountAmount)}</dd>
+          </div>
+        ) : null}
+        <div className="flex justify-between border-t border-gray-300 pt-2 text-sm font-bold">
+          <dt>Final Payable</dt>
+          <dd className="tabular-nums">{formatINR(totals.finalTotal)}</dd>
+        </div>
+        {paidAmount > 0 ? (
+          <div className="flex justify-between text-xs font-semibold">
+            <dt>Balance Due</dt>
+            <dd className="tabular-nums">{formatINR(remainingAmount)}</dd>
+          </div>
+        ) : null}
+      </dl>
+
+      {activePending ? (
+        <div className="mt-4 flex flex-col items-center border-t border-dashed border-gray-400 pt-4 text-center">
+          <p className="text-xs font-bold uppercase tracking-wider">
+            Scan &amp; Pay via UPI
+          </p>
+          <p className="mt-0.5 text-[11px] text-gray-600">
+            Exact Amount: {formatINR(activePending.amountPaise / 100)}
+          </p>
+          <div className="my-3 rounded border border-gray-200 bg-white p-2">
+            {renderQrGraphic(
+              activePending.upiUri || activePending.paymentUrl,
+              148,
+            )}
+          </div>
+          <p className="font-mono text-[10px] text-gray-600">
+            Payment Ref: {activePending.paymentId}
+          </p>
+        </div>
+      ) : (
+        <div className="mt-4 border-t border-dashed border-gray-400 pt-3 text-center text-xs">
+          <p className="font-semibold">
+            {activeOrder?.paid
+              ? "Payment Status: PAID (Cash)"
+              : `Payment Method: ${paymentMode === "cash" ? "Cash" : "Online / UPI"}`}
+          </p>
+          <p className="mt-1 text-[11px] text-gray-600">
+            Thank you for dining with us!
+          </p>
+        </div>
+      )}
+    </section>
+  </>
   );
 }

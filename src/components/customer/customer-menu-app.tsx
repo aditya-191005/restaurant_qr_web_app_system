@@ -18,18 +18,32 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  collection,
+  doc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  where,
+} from "firebase/firestore";
+import {
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
 } from "react";
 import { BrandMark } from "@/components/auth/brand-mark";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { DishImage } from "@/components/ui/dish-image";
 import { cn } from "@/lib/cn";
 import { formatINR } from "@/lib/currency";
+import { getFirebaseClientFirestore } from "@/lib/firebase/client";
+import {
+  logRealtimeDiag,
+  signInCustomerClient,
+  signOutFirebaseClient,
+} from "@/lib/firebase/client-listeners";
 import {
   clearScopedCart,
   loadScopedCart,
@@ -98,169 +112,61 @@ interface CustomerSnapshot {
 
 type CartEntry = ScopedCartEntry;
 
-const WAITER_HOLD_DURATION_MS = 750;
-
-interface HoldToCallWaiterButtonProps {
+interface CallWaiterButtonProps {
   disabled: boolean;
   assistanceStatus: CustomerSnapshot["assistanceStatus"];
   onConfirm: () => Promise<void>;
 }
 
-function HoldToCallWaiterButton({
+function CallWaiterButton({
   disabled,
   assistanceStatus,
   onConfirm,
-}: HoldToCallWaiterButtonProps) {
-  const [holding, setHolding] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [filledRing, setFilledRing] = useState(false);
-  const rafRef = useRef<number | null>(null);
-  const ringTimerRef = useRef<number | null>(null);
-  const startTimeRef = useRef<number>(0);
-  const triggeredRef = useRef(false);
-
-  const stopHold = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    setHolding(false);
-    if (!triggeredRef.current) {
-      setProgress(0);
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-      }
-      if (ringTimerRef.current !== null) {
-        window.clearTimeout(ringTimerRef.current);
-      }
-    };
-  }, []);
-
-  const startHold = useCallback(() => {
-    if (disabled || triggeredRef.current || rafRef.current !== null) return;
-    setHolding(true);
-    setProgress(0);
-    startTimeRef.current = performance.now();
-
-    const tick = (now: number) => {
-      const elapsed = now - startTimeRef.current;
-      const pct = Math.min(100, (elapsed / WAITER_HOLD_DURATION_MS) * 100);
-      setProgress(pct);
-
-      if (elapsed >= WAITER_HOLD_DURATION_MS) {
-        triggeredRef.current = true;
-        rafRef.current = null;
-        setHolding(false);
-        setFilledRing(true);
-
-        if (
-          typeof navigator !== "undefined" &&
-          typeof navigator.vibrate === "function"
-        ) {
-          navigator.vibrate([45, 30, 70]);
-        }
-
-        if (ringTimerRef.current !== null) {
-          window.clearTimeout(ringTimerRef.current);
-        }
-        ringTimerRef.current = window.setTimeout(() => {
-          setFilledRing(false);
-        }, 800);
-
-        void onConfirm().finally(() => {
-          triggeredRef.current = false;
-          setProgress(0);
-        });
-        return;
-      }
-
-      rafRef.current = requestAnimationFrame(tick);
-    };
-
-    rafRef.current = requestAnimationFrame(tick);
-  }, [disabled, onConfirm]);
-
-  const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    if ((e.key === " " || e.key === "Enter") && !e.repeat) {
-      e.preventDefault();
-      startHold();
-    }
-  };
-
-  const handleKeyUp = (e: KeyboardEvent<HTMLButtonElement>) => {
-    if (e.key === " " || e.key === "Enter") {
-      e.preventDefault();
-      stopHold();
-    }
-  };
+}: CallWaiterButtonProps) {
+  const [submitting, setSubmitting] = useState(false);
 
   const isActive =
     assistanceStatus === "requested" || assistanceStatus === "dispatched";
 
+  const handleClick = async () => {
+    if (disabled || submitting || isActive) return;
+    setSubmitting(true);
+    try {
+      await onConfirm();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <button
       type="button"
-      disabled={disabled}
-      title={isActive ? "Waiter already notified" : "Press and hold to call a waiter"}
+      disabled={disabled || submitting || isActive}
+      title={isActive ? "Waiter already notified" : "Call a waiter"}
       aria-label={
         assistanceStatus === "dispatched"
           ? "Waiter on the way"
           : assistanceStatus === "requested"
             ? "Waiter called"
-            : "Press and hold to call a waiter"
+            : "Call a waiter"
       }
-      onPointerDown={(e) => {
-        if (e.button !== 0 && e.pointerType === "mouse") return;
-        startHold();
-      }}
-      onPointerUp={stopHold}
-      onPointerLeave={stopHold}
-      onPointerCancel={stopHold}
-      onBlur={stopHold}
-      onKeyDown={handleKeyDown}
-      onKeyUp={handleKeyUp}
-      onContextMenu={(e) => e.preventDefault()}
+      onClick={() => void handleClick()}
       className={cn(
-        "relative inline-flex h-9 touch-none select-none items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-xl border px-3 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-amber-500/50 disabled:cursor-not-allowed disabled:opacity-65",
+        "inline-flex h-9 select-none items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-amber-500/50 disabled:cursor-not-allowed disabled:opacity-65",
         isActive
           ? "border-amber-500/40 bg-amber-500/12 text-amber-500"
-          : holding
-            ? "border-amber-500 bg-amber-500/10 text-ink"
-            : "border-border bg-card text-ink hover:border-primary/50",
-        filledRing && "ring-2 ring-amber-500/75 ring-offset-2 ring-offset-bg",
+          : "border-border bg-card text-ink hover:border-primary/50",
       )}
     >
-      <span
-        aria-hidden="true"
-        style={{ width: `${progress}%` }}
-        className="pointer-events-none absolute inset-y-0 left-0 bg-amber-500 transition-none"
-      />
-      <span
-        className={cn(
-          "relative z-10 inline-flex items-center gap-1.5 transition-colors",
-          progress > 48 ? "text-black" : "",
-        )}
-      >
-        <BellRing
-          className={cn(
-            "h-3.5 w-3.5 shrink-0",
-            filledRing && "animate-bounce motion-reduce:animate-none",
-          )}
-        />
-        <span>
-          {assistanceStatus === "dispatched"
-            ? "On the Way"
-            : assistanceStatus === "requested"
-              ? "Waiter Called"
-              : holding
-                ? "Hold..."
-                : "Call Waiter"}
-        </span>
+      <BellRing className="h-3.5 w-3.5 shrink-0" />
+      <span>
+        {assistanceStatus === "dispatched"
+          ? "On the Way"
+          : assistanceStatus === "requested"
+            ? "Waiter Called"
+            : submitting
+              ? "Calling..."
+              : "Call Waiter"}
       </span>
     </button>
   );
@@ -399,62 +305,236 @@ export function CustomerMenuApp() {
     };
   }, [reloadKey]);
 
-  // Scoped SSE stream for real-time order & notification updates
+  // Scoped Firestore onSnapshot listeners for real-time order, notification, session & menu updates
   const hasSnapshot = snapshot !== null;
   useEffect(() => {
     if (sessionEnded || !hasSnapshot) return;
-    const source = new EventSource("/api/customer/stream");
+    let closed = false;
+    const unsubs: Array<() => void> = [];
 
-    source.addEventListener("state", (event) => {
+    const start = async () => {
       try {
-        const payload = JSON.parse((event as MessageEvent<string>).data) as {
-          orders: CustomerOrder[];
-          notifications: CustomerNotification[];
-          assistanceStatus: CustomerSnapshot["assistanceStatus"];
-        };
+        const scope = await signInCustomerClient();
+        if (closed) return;
 
-        for (const n of payload.notifications) {
-          if (!seenNotificationIdsRef.current.has(n.id)) {
-            seenNotificationIdsRef.current.add(n.id);
-            if (n.title.toLowerCase().includes("ready")) {
-              miseToast.success(`${n.title} — ${n.message}`, {
-                dedupeKey: `ready:${n.id}`,
-              });
-            }
-          }
-        }
+        const db = getFirebaseClientFirestore();
+        const branchBase = [
+          "restaurants",
+          scope.restaurantId,
+          "branches",
+          scope.branchId,
+        ] as const;
 
-        setSnapshot((prev) =>
-          prev
-            ? {
-                ...prev,
-                orders: payload.orders,
-                notifications: payload.notifications,
-                assistanceStatus: payload.assistanceStatus,
+        const sessionRef = doc(db, ...branchBase, "tableSessions", scope.sessionId);
+        let isInitialSession = true;
+        logRealtimeDiag("customer", "subscribing", {
+          restaurantId: scope.restaurantId,
+          branchId: scope.branchId,
+          sessionId: scope.sessionId,
+        });
+        unsubs.push(
+          onSnapshot(
+            sessionRef,
+            (snap) => {
+              if (closed) return;
+              logRealtimeDiag(
+                "customer",
+                isInitialSession ? "initial:session" : "update:session",
+                { exists: snap.exists() },
+              );
+              isInitialSession = false;
+              const data = snap.data() as
+                | {
+                    status?: string;
+                    assistanceStatus?: CustomerSnapshot["assistanceStatus"];
+                  }
+                | undefined;
+              if (!snap.exists() || data?.status !== "active") {
+                setSessionEnded(true);
+                void signOutFirebaseClient();
+                setCart([]);
+                idempotencyAttemptRef.current = null;
+                if (typeof window !== "undefined") {
+                  try {
+                    clearScopedCart(window.localStorage);
+                  } catch {
+                    // Ignore storage errors
+                  }
+                }
+                return;
               }
-            : prev,
+              if (data.assistanceStatus) {
+                setSnapshot((prev) =>
+                  prev
+                    ? { ...prev, assistanceStatus: data.assistanceStatus! }
+                    : prev,
+                );
+              }
+            },
+            (err) => {
+              logRealtimeDiag("customer", "error:session", {
+                code: err.code,
+                message: err.message,
+              });
+              console.error("[realtime:customer] session listener failed:", err.code, err.message);
+              if (!closed && err.code === "permission-denied") {
+                setSessionEnded(true);
+              }
+            },
+          ),
         );
-      } catch {
-        // Ignore malformed SSE frame
-      }
-    });
 
-    source.addEventListener("session_ended", () => {
-      setSessionEnded(true);
-      setCart([]);
-      idempotencyAttemptRef.current = null;
-      if (typeof window !== "undefined") {
-        try {
-          clearScopedCart(window.localStorage);
-        } catch {
-          // Ignore storage errors
-        }
+        const ordersQ = query(
+          collection(db, ...branchBase, "orders"),
+          where("sessionId", "==", scope.sessionId),
+          orderBy("createdAt", "desc"),
+          limit(50),
+        );
+        let isInitialOrders = true;
+        unsubs.push(
+          onSnapshot(
+            ordersQ,
+            (snap) => {
+              if (closed) return;
+              logRealtimeDiag(
+                "customer",
+                isInitialOrders ? "initial:orders" : "update:orders",
+                { docs: snap.size, changes: snap.docChanges().length },
+              );
+              isInitialOrders = false;
+              const orders = snap.docs.map((d) => {
+                const o = d.data() as CustomerOrder & { kitchenStatus?: string };
+                return {
+                  id: d.id,
+                  orderNumber: o.orderNumber,
+                  status: o.status,
+                  kitchenStatus: o.kitchenStatus ?? "queued",
+                  createdAt: o.createdAt,
+                  prepStartedAt: o.prepStartedAt,
+                  readyAt: o.readyAt,
+                  specialInstructions: o.specialInstructions,
+                  items: o.items ?? [],
+                } as CustomerOrder;
+              });
+              setSnapshot((prev) => (prev ? { ...prev, orders } : prev));
+            },
+            (err) => {
+              logRealtimeDiag("customer", "error:orders", {
+                code: err.code,
+                message: err.message,
+              });
+              console.error("[realtime:customer] orders listener failed:", err.code, err.message);
+            },
+          ),
+        );
+
+        const notifsQ = query(
+          collection(db, ...branchBase, "notifications"),
+          where("sessionId", "==", scope.sessionId),
+          orderBy("createdAt", "desc"),
+          limit(25),
+        );
+        let isInitialNotifs = true;
+        unsubs.push(
+          onSnapshot(
+            notifsQ,
+            (snap) => {
+              if (closed) return;
+              logRealtimeDiag(
+                "customer",
+                isInitialNotifs ? "initial:notifications" : "update:notifications",
+                { docs: snap.size },
+              );
+              isInitialNotifs = false;
+              const notifications = snap.docs.map((d) => {
+                const n = d.data() as CustomerNotification;
+                return {
+                  id: d.id,
+                  type: n.type,
+                  title: n.title,
+                  message: n.message,
+                  createdAt: n.createdAt,
+                };
+              });
+              for (const n of notifications) {
+                if (!seenNotificationIdsRef.current.has(n.id)) {
+                  seenNotificationIdsRef.current.add(n.id);
+                  if (n.title.toLowerCase().includes("ready")) {
+                    miseToast.success(`${n.title} — ${n.message}`, {
+                      dedupeKey: `ready:${n.id}`,
+                    });
+                  }
+                }
+              }
+              setSnapshot((prev) => (prev ? { ...prev, notifications } : prev));
+            },
+            (err) => {
+              logRealtimeDiag("customer", "error:notifications", {
+                code: err.code,
+                message: err.message,
+              });
+              console.error("[realtime:customer] notifications listener failed:", err.code, err.message);
+            },
+          ),
+        );
+
+        let isInitialMenu = true;
+        const menuItemsQ = query(
+          collection(db, ...branchBase, "menuItems"),
+          where("isAvailable", "==", true),
+        );
+        unsubs.push(
+          onSnapshot(
+            menuItemsQ,
+            (snap) => {
+              if (closed) return;
+              logRealtimeDiag(
+                "customer",
+                isInitialMenu ? "initial:menuItems" : "update:menuItems",
+                { docs: snap.size, changes: snap.docChanges().length },
+              );
+              if (isInitialMenu) {
+                isInitialMenu = false;
+                return;
+              }
+              const items = snap.docs.map((d) => {
+                const m = d.data() as CustomerSnapshot["items"][number];
+                return {
+                  id: d.id,
+                  categoryId: m.categoryId,
+                  name: m.name,
+                  description: m.description,
+                  pricePaise: m.pricePaise,
+                  imageUrl: m.imageUrl,
+                  isAvailable: m.isAvailable,
+                };
+              });
+              setSnapshot((prev) => (prev ? { ...prev, items } : prev));
+            },
+            (err) => {
+              logRealtimeDiag("customer", "error:menuItems", {
+                code: err.code,
+                message: err.message,
+              });
+              console.error("[realtime:customer] menuItems listener failed:", err.code, err.message);
+            },
+          ),
+        );
+      } catch (err) {
+        logRealtimeDiag("customer", "auth-or-init-error", {
+          message: err instanceof Error ? err.message : "unknown",
+        });
+        console.error("[realtime:customer] Failed to start listeners:", err);
       }
-      source.close();
-    });
+    };
+
+    void start();
 
     return () => {
-      source.close();
+      closed = true;
+      for (const unsub of unsubs) {
+        unsub();
+      }
     };
   }, [sessionEnded, hasSnapshot]);
 
@@ -738,7 +818,7 @@ export function CustomerMenuApp() {
           </div>
 
           <div className="flex items-center gap-2">
-            <HoldToCallWaiterButton
+            <CallWaiterButton
               disabled={
                 requestingAssistance ||
                 snapshot.assistanceStatus === "requested" ||

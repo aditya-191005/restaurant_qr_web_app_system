@@ -17,6 +17,21 @@ service cloud.firestore {
       return request.auth.token.role in roles;
     }
 
+    function isActiveCustomer(restaurantId, branchId) {
+      return request.auth != null
+        && request.auth.token.role == 'customer'
+        && request.auth.token.restaurantId == restaurantId
+        && request.auth.token.branchId == branchId;
+    }
+
+    function hasActiveCustomerSession(restaurantId, branchId) {
+      return isActiveCustomer(restaurantId, branchId)
+        && request.auth.token.sessionId is string
+        && exists(/databases/$(database)/documents/restaurants/$(restaurantId)/branches/$(branchId)/tableSessions/$(request.auth.token.sessionId))
+        && get(/databases/$(database)/documents/restaurants/$(restaurantId)/branches/$(branchId)/tableSessions/$(request.auth.token.sessionId)).data.status == 'active'
+        && get(/databases/$(database)/documents/restaurants/$(restaurantId)/branches/$(branchId)/tableSessions/$(request.auth.token.sessionId)).data.customerAccessVersion == request.auth.token.customerAccessVersion;
+    }
+
     match /restaurants/{restaurantId} {
       allow read: if isActiveStaff()
         && request.auth.token.restaurantId == restaurantId;
@@ -39,8 +54,11 @@ service cloud.firestore {
         }
 
         match /tableSessions/{sessionId} {
-          allow read: if inBranch(restaurantId, branchId)
-            && hasRole(['admin', 'reception']);
+          allow read: if (inBranch(restaurantId, branchId) && hasRole(['admin', 'reception']))
+            || (isActiveCustomer(restaurantId, branchId)
+              && request.auth.token.sessionId == sessionId
+              && resource.data.status == 'active'
+              && resource.data.customerAccessVersion == request.auth.token.customerAccessVersion);
           allow write: if false;
         }
 
@@ -51,18 +69,21 @@ service cloud.firestore {
         }
 
         match /menuCategories/{categoryId} {
-          allow read: if inBranch(restaurantId, branchId);
+          allow read: if inBranch(restaurantId, branchId)
+            || isActiveCustomer(restaurantId, branchId);
           allow write: if false;
         }
 
         match /menuItems/{itemId} {
-          allow read: if inBranch(restaurantId, branchId);
+          allow read: if inBranch(restaurantId, branchId)
+            || isActiveCustomer(restaurantId, branchId);
           allow write: if false;
         }
 
         match /orders/{orderId} {
-          allow read: if inBranch(restaurantId, branchId)
-            && hasRole(['admin', 'reception', 'kitchen']);
+          allow read: if (inBranch(restaurantId, branchId) && hasRole(['admin', 'reception', 'kitchen']))
+            || (hasActiveCustomerSession(restaurantId, branchId)
+              && resource.data.sessionId == request.auth.token.sessionId);
           allow write: if false;
         }
 
@@ -79,8 +100,9 @@ service cloud.firestore {
         }
 
         match /notifications/{notificationId} {
-          allow read: if inBranch(restaurantId, branchId)
-            && hasRole(['admin', 'reception']);
+          allow read: if (inBranch(restaurantId, branchId) && hasRole(['admin', 'reception']))
+            || (hasActiveCustomerSession(restaurantId, branchId)
+              && resource.data.sessionId == request.auth.token.sessionId);
           allow write: if false;
         }
 

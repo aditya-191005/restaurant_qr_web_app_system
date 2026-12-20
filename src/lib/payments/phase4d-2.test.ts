@@ -367,3 +367,191 @@ test("Cashfree webhook rejects invalid signatures & stale timestamps, deduplicat
       err.code === "INVALID_PAYMENT_TRANSITION",
   );
 });
+
+test("Cashfree PAYMENT_LINK_EVENT settles PAID, marks EXPIRED without releasing, and blocks old link on already-paid bill", async () => {
+  const adapter = createInMemoryFirestoreAdapter();
+  await seedPendingBillAndOrder(adapter);
+  const repos = new MiseRepositories(adapter);
+
+  // Create two pending online payment links on the same unpaid bill
+  await repos.recordIdempotentPaymentTransaction(SCOPE, {
+    billId: "bill-cf-1",
+    paymentId: "pay-link-old",
+    idempotencyKey: "idem_link_old_01",
+    providerReference: "cf_link_old",
+    method: "upi",
+    processedByStaffId: "STF-1002",
+    amountPaise: 52_500,
+    paymentStatus: "pending",
+    paymentUrl: "https://payments.cashfree.com/links/old",
+  });
+
+  await repos.recordIdempotentPaymentTransaction(SCOPE, {
+    billId: "bill-cf-1",
+    paymentId: "pay-link-exp",
+    idempotencyKey: "idem_link_exp_01",
+    providerReference: "cf_link_exp",
+    method: "upi",
+    processedByStaffId: "STF-1002",
+    amountPaise: 52_500,
+    paymentStatus: "pending",
+    paymentUrl: "https://payments.cashfree.com/links/exp",
+  });
+
+  const nowMs = 1_700_000_200_000;
+  const ts = String(nowMs);
+
+  // 1. Expired payment link notification marks payment expired without settling bill
+  const expiredBody = JSON.stringify({
+    type: "PAYMENT_LINK_EVENT",
+    data: {
+      link_id: "pay-link-exp",
+      cf_link_id: "cf_link_exp",
+      link_status: "EXPIRED",
+      link_amount: 525.0,
+      link_notes: {
+        billId: "bill-cf-1",
+        paymentId: "pay-link-exp",
+        idempotencyKey: "idem_link_exp_01",
+      },
+    },
+  });
+  const expSig = computeCashfreeSignature(ts, expiredBody, WEBHOOK_SECRET);
+  const expRes = await processVerifiedCashfreeWebhook({
+    scope: SCOPE,
+    rawBody: expiredBody,
+    timestamp: ts,
+    signature: expSig,
+    secret: WEBHOOK_SECRET,
+    repos,
+    nowMs,
+  });
+  assert.equal(expRes.payment.status, "expired");
+  assert.equal(expRes.bill.status, "unpaid");
+
+  // 2. Cash payment settles the bill
+  const cashRes = await repos.recordIdempotentPaymentTransaction(SCOPE, {
+    billId: "bill-cf-1",
+    paymentId: "pay-cash-1",
+    idempotencyKey: "idem_cash_01",
+    method: "cash",
+    processedByStaffId: "STF-1002",
+    paymentStatus: "succeeded",
+  });
+  assert.equal(cashRes.bill.status, "paid");
+
+  // 3. Old pending link cannot settle an already-paid bill
+  const latePaidBody = JSON.stringify({
+    type: "PAYMENT_LINK_EVENT",
+    data: {
+      link_id: "pay-link-old",
+      cf_link_id: "cf_link_old",
+      link_status: "PAID",
+      link_amount: 525.0,
+      link_amount_paid: 525.0,
+      link_notes: {
+        billId: "bill-cf-1",
+        paymentId: "pay-link-old",
+        idempotencyKey: "idem_link_old_01",
+      },
+    },
+  });
+  const lateSig = computeCashfreeSignature(ts, latePaidBody, WEBHOOK_SECRET);
+  await assert.rejects(
+    () =>
+      processVerifiedCashfreeWebhook({
+        scope: SCOPE,
+        rawBody: latePaidBody,
+        timestamp: ts,
+        signature: lateSig,
+        secret: WEBHOOK_SECRET,
+        repos,
+        nowMs: nowMs + 1000,
+      }),
+    (err) =>
+      err instanceof RepositoryError &&
+      err.statusCode === 409 &&
+      err.code === "PAYMENT_EXCEEDS_BALANCE",
+  );
+});
+
+test("Admin listAdminOrders & getAdminOrderDetail: accurate summary counts, pagination, cancelled zero-payable, and sanitized payment details", async () => {
+  const adapter = createInMemoryFirestoreAdapter();
+  await seedPendingBillAndOrder(adapter);
+  const repos = new MiseRepositories(adapter);
+
+  // Add a cancelled order and a served+paid order
+  await adapter.setDoc(orderDocPath("restro", "main", "ord-cf-2"), {
+    id: "ord-cf-2",
+    restaurantId: "restro",
+    branchId: "main",
+    orderNumber: "ORD-CF-2",
+    sessionId: "sess-cf-1",
+    tableId: "TBL-1",
+    tableLabel: "T-01",
+    customerName: "Aarav Sharma",
+    customerPhone: "+91 9876543210",
+    items: [
+      {
+        id: "oi-2",
+        menuItemId: "DISH-2",
+        name: "Paneer Tikka",
+        qty: 1,
+        pricePaise: 30_000,
+      },
+    ],
+    status: "cancelled",
+    kitchenStatus: "queued",
+    createdAt: 1_700_000_050_000,
+    cancelledAt: 1_700_000_060_000,
+    paid: false,
+  });
+
+  // Record a sensitive-looking pending payment on bill-cf-1
+  await repos.recordIdempotentPaymentTransaction(SCOPE, {
+    billId: "bill-cf-1",
+    paymentId: "pay-admin-1",
+    idempotencyKey: "idem_admin_secret_key",
+    providerReference: "cf_ref_admin_1",
+    method: "upi",
+    processedByStaffId: "STF-1002",
+    amountPaise: 52_500,
+    paymentStatus: "pending",
+    paymentUrl: "https://payments.cashfree.com/links/secret",
+    upiUri: "upi://pay?pa=secret@upi",
+  });
+
+  const listRes = await repos.listAdminOrders(SCOPE, {
+    page: 1,
+    pageSize: 1,
+    sort: "newest",
+  });
+
+  assert.equal(listRes.summary.totalOrders, 2);
+  assert.equal(listRes.summary.preparingOrders, 1);
+  assert.equal(listRes.summary.cancelledOrders, 1);
+  assert.equal(listRes.pagination.totalItems, 2);
+  assert.equal(listRes.pagination.totalPages, 2);
+  assert.equal(listRes.items.length, 1);
+  // Newest is ord-cf-2 (cancelled) -> 0 outstanding & 0 totalAmountPaise
+  assert.equal(listRes.items[0].id, "ord-cf-2");
+  assert.equal(listRes.items[0].totalAmountPaise, 0);
+  assert.equal(listRes.items[0].outstandingPaise, 0);
+
+  // Search by customer name
+  const searchRes = await repos.listAdminOrders(SCOPE, {
+    search: "Aarav",
+  });
+  assert.equal(searchRes.items.length, 1);
+  assert.equal(searchRes.items[0].id, "ord-cf-2");
+
+  // Detail view for ord-cf-1 strips sensitive payment fields
+  const detail = await repos.getAdminOrderDetail(SCOPE, "ord-cf-1");
+  assert.equal(detail.order.orderNumber, "#5001");
+  assert.equal(detail.financials.finalPayablePaise, 52_500);
+  assert.equal(detail.payments.length, 1);
+  assert.equal("idempotencyKey" in detail.payments[0], false);
+  assert.equal("paymentUrl" in detail.payments[0], false);
+  assert.equal("upiUri" in detail.payments[0], false);
+  assert.equal(detail.sessionOrders.length, 2);
+});

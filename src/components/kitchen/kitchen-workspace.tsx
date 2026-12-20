@@ -3,8 +3,23 @@
 import { AlertCircle, ChefHat, Clock, RefreshCw } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useCallback, useEffect, useState } from "react";
+import {
+  collection,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  where,
+} from "firebase/firestore";
 import { BrandMark } from "@/components/auth/brand-mark";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { getFirebaseClientFirestore } from "@/lib/firebase/client";
+import {
+  logRealtimeDiag,
+  signInStaffClient,
+} from "@/lib/firebase/client-listeners";
+import { toKitchenTicketView } from "@/lib/kitchen/firestore-projection";
+import type { OrderDoc } from "@/lib/firestore/schemas";
 import { miseToast } from "@/lib/ui/toast-store";
 import type {
   KitchenTicket,
@@ -44,59 +59,83 @@ export function KitchenWorkspace() {
     }
   }, []);
 
-  // Real-time SSE subscription with automatic reconnect & fallback sync
+  // Real-time Firestore onSnapshot subscription with automatic reconnect & cleanup
   useEffect(() => {
     let closed = false;
-    let source: EventSource | null = null;
-    let fallbackPoll: number | null = null;
+    let unsubscribe: (() => void) | null = null;
 
-    const connect = () => {
-      if (closed) return;
-      source = new EventSource("/api/kitchen/stream");
-
-      source.addEventListener("tickets", (event) => {
+    const start = async () => {
+      try {
+        const scope = await signInStaffClient();
         if (closed) return;
-        try {
-          const payload = JSON.parse(event.data) as {
-            tickets: KitchenTicket[];
-          };
-          setTickets(payload.tickets);
-          setConnection("connected");
-          setErrorMsg(null);
-          setIsLoading(false);
-        } catch {
-          // Ignore malformed event
-        }
-      });
 
-      source.onopen = () => {
-        if (!closed) {
-          setConnection("connected");
-        }
-      };
+        const db = getFirebaseClientFirestore();
+        const q = query(
+          collection(
+            db,
+            "restaurants",
+            scope.restaurantId,
+            "branches",
+            scope.branchId,
+            "orders",
+          ),
+          where("status", "in", ["queued", "preparing", "ready"]),
+          orderBy("createdAt", "asc"),
+          limit(100),
+        );
 
-      source.onerror = () => {
-        if (!closed) {
-          setConnection("reconnecting");
-        }
-      };
-    };
-
-    connect();
-    fallbackPoll = window.setInterval(() => {
-      if (connection === "reconnecting") {
+        let isInitial = true;
+        logRealtimeDiag("kitchen", "subscribing", {
+          restaurantId: scope.restaurantId,
+          branchId: scope.branchId,
+        });
+        unsubscribe = onSnapshot(
+          q,
+          (snap) => {
+            if (closed) return;
+            logRealtimeDiag("kitchen", isInitial ? "initial:orders" : "update:orders", {
+              docs: snap.size,
+              changes: snap.docChanges().length,
+            });
+            isInitial = false;
+            const nextTickets = snap.docs
+              .map((d) => d.data() as OrderDoc)
+              .filter((o) => o.status !== "served" && o.status !== "cancelled" && o.items.length > 0)
+              .map(toKitchenTicketView);
+            setTickets(nextTickets);
+            setConnection("connected");
+            setErrorMsg(null);
+            setIsLoading(false);
+          },
+          (err) => {
+            if (closed) return;
+            logRealtimeDiag("kitchen", "error:orders", {
+              code: err.code,
+              message: err.message,
+            });
+            console.error("[realtime:kitchen] Listener failed:", err.code, err.message);
+            setConnection("reconnecting");
+            setErrorMsg(err.message || "Lost connection to kitchen orders.");
+          },
+        );
+      } catch (err) {
+        if (closed) return;
+        console.error("[realtime:kitchen] Failed to start listener:", err);
+        setConnection("reconnecting");
+        setErrorMsg(
+          err instanceof Error ? err.message : "Failed to connect to kitchen.",
+        );
         void fetchTickets();
       }
-    }, 5000);
+    };
+
+    void start();
 
     return () => {
       closed = true;
-      source?.close();
-      if (fallbackPoll !== null) {
-        window.clearInterval(fallbackPoll);
-      }
+      unsubscribe?.();
     };
-  }, [connection, fetchTickets]);
+  }, [fetchTickets]);
 
   // 1-second local timer tick (zero server queries)
   useEffect(() => {

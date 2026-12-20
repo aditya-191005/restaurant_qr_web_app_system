@@ -10,6 +10,9 @@ import {
   type KeyboardEvent,
   type TouchEvent,
 } from "react";
+import { collection, onSnapshot, query, where } from "firebase/firestore";
+import { getFirebaseClientFirestore } from "@/lib/firebase/client";
+import { signInStaffClient } from "@/lib/firebase/client-listeners";
 import {
   AlertCircle,
   Pencil,
@@ -259,6 +262,55 @@ export function AdminTablesView() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    let closed = false;
+    let unsub: (() => void) | null = null;
+    let isInitial = true;
+
+    const start = async () => {
+      try {
+        const scope = await signInStaffClient();
+        if (closed) return;
+        const db = getFirebaseClientFirestore();
+        const q = query(
+          collection(
+            db,
+            "restaurants",
+            scope.restaurantId,
+            "branches",
+            scope.branchId,
+            "tables",
+          ),
+          where("isActive", "==", true),
+        );
+        unsub = onSnapshot(
+          q,
+          (snap) => {
+            if (closed) return;
+            if (isInitial) {
+              isInitial = false;
+              return;
+            }
+            const nextTables = snap.docs
+              .map((d) => d.data() as TableDoc)
+              .sort((a, b) => a.number.localeCompare(b.number));
+            setTables(nextTables);
+          },
+          (err) => {
+            console.error("[realtime:admin-tables] Listener failed:", err.code, err.message);
+          },
+        );
+      } catch (err) {
+        console.error("[realtime:admin-tables] Failed to start listener:", err);
+      }
+    };
+    void start();
+    return () => {
+      closed = true;
+      unsub?.();
+    };
+  }, [loadTables]);
 
   const floorNameMap = useMemo(
     () => new Map(floors.map((f) => [f.id, f.name])),

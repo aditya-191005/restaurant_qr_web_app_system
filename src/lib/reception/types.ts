@@ -112,6 +112,14 @@ export interface ReceptionOrder {
   billId?: string;
   billStatus?: "unpaid" | "partially_paid" | "paid";
   paymentMethod?: "card" | "cash" | "upi";
+  pendingPayment?: {
+    billId: string;
+    paymentId: string;
+    amountPaise: number;
+    paymentUrl?: string;
+    upiUri?: string;
+    expiresAt?: number;
+  };
 }
 
 export interface Reservation {

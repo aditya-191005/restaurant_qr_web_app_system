@@ -15,6 +15,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertCircle,
+  ClipboardList,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -27,6 +28,7 @@ import {
 } from "lucide-react";
 import { BrandMark } from "@/components/auth/brand-mark";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { signOutFirebaseClient } from "@/lib/firebase/client-listeners";
 import type { AdminOverviewStats } from "@/lib/firestore/repositories";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "@/lib/motion";
 import type {
@@ -81,6 +83,12 @@ const NAV_ITEMS = [
     href: "/admin/tables",
     label: "Table Management",
     icon: Table2,
+    exact: false,
+  },
+  {
+    href: "/admin/orders",
+    label: "Order Management",
+    icon: ClipboardList,
     exact: false,
   },
   {
@@ -216,6 +224,7 @@ export function AdminShell({ title, breadcrumb, children }: AdminShellProps) {
 
   const handleSignOut = async () => {
     await fetch("/api/auth/logout", { method: "POST" });
+    await signOutFirebaseClient();
     setUser(null);
     setData(null);
     setLoadError(null);

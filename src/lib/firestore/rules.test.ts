@@ -88,3 +88,59 @@ test("Security Rules deny all client SDK writes and block idempotency collection
   const writeAllows = rulesSource.match(/allow\s+write:\s*if\s*true/g);
   assert.equal(writeAllows, null);
 });
+
+test("Security Rules scope customer reads to active matching sessionId and customerAccessVersion", () => {
+  assert.equal(rulesSource.includes("function hasActiveCustomerSession("), true);
+  assert.equal(rulesSource.includes("exists(/databases/$(database)/documents/restaurants/$(restaurantId)/branches/$(branchId)/tableSessions/$(request.auth.token.sessionId))"), true);
+  assert.equal(rulesSource.includes("data.status == 'active'"), true);
+  assert.equal(
+    rulesSource.includes(
+      "data.customerAccessVersion == request.auth.token.customerAccessVersion",
+    ),
+    true,
+  );
+
+  const sessionsBlock = extractMatchBlock("match /tableSessions/{sessionId}");
+  assert.equal(
+    sessionsBlock.includes("request.auth.token.sessionId == sessionId"),
+    true,
+  );
+  assert.equal(sessionsBlock.includes("resource.data.status == 'active'"), true);
+
+  const notificationsBlock = extractMatchBlock(
+    "match /notifications/{notificationId}",
+  );
+  assert.equal(
+    notificationsBlock.includes("hasActiveCustomerSession(restaurantId, branchId)"),
+    true,
+  );
+  assert.equal(
+    notificationsBlock.includes(
+      "resource.data.sessionId == request.auth.token.sessionId",
+    ),
+    true,
+  );
+
+  const ordersBlock = extractMatchBlock("match /orders/{orderId}");
+  assert.equal(
+    ordersBlock.includes("hasActiveCustomerSession(restaurantId, branchId)"),
+    true,
+  );
+  assert.equal(
+    ordersBlock.includes(
+      "resource.data.sessionId == request.auth.token.sessionId",
+    ),
+    true,
+  );
+
+  for (const sensitive of [
+    "match /bills/{billId}",
+    "match /payments/{paymentId}",
+    "match /staff/{staffId}",
+    "match /auditLogs/{logId}",
+  ]) {
+    const block = extractMatchBlock(sensitive);
+    assert.equal(block.includes("isActiveCustomer"), false);
+    assert.equal(block.includes("hasActiveCustomerSession"), false);
+  }
+});

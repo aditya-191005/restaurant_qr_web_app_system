@@ -2,7 +2,32 @@
 
 import { AlertCircle, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import {
+  collection,
+  doc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  where,
+} from "firebase/firestore";
 import { formatINR } from "@/lib/currency";
+import { getFirebaseClientFirestore } from "@/lib/firebase/client";
+import {
+  logRealtimeDiag,
+  signInStaffClient,
+} from "@/lib/firebase/client-listeners";
+import type {
+  BillDoc,
+  BranchDoc,
+  CombinedGroupDoc,
+  MenuItemDoc,
+  NotificationDoc,
+  OrderDoc,
+  TableDoc,
+  TableSessionDoc,
+} from "@/lib/firestore/schemas";
+import { projectReceptionStateFromSnapshot } from "@/lib/reception/client-projection";
 import { miseToast } from "@/lib/ui/toast-store";
 import type { ReceptionState } from "@/lib/reception/types";
 import { BillSidebar } from "./bill-sidebar";
@@ -57,57 +82,238 @@ export function ReceptionWorkspace() {
     }
   }, []);
 
+  // Real-time synchronization via scoped Firestore onSnapshot listeners (zero polling / zero re-fetch)
   useEffect(() => {
-    let active = true;
-    fetch("/api/reception/state", { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error("Unable to load reception floor data.");
-        }
-        return (await res.json()) as { state: ReceptionState };
-      })
-      .then((data) => {
-        if (active) {
-          setState(data.state);
-          setLoadError(null);
-          setIsLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          setLoadError(
-            err instanceof Error
-              ? err.message
-              : "Failed to load reception state.",
-          );
-          setIsLoading(false);
-        }
-      });
+    let closed = false;
+    const unsubs: Array<() => void> = [];
+    let projectTimer: number | null = null;
 
-    return () => {
-      active = false;
+    const liveDocs = {
+      branch: null as BranchDoc | null,
+      tables: [] as TableDoc[],
+      sessions: [] as TableSessionDoc[],
+      combinedGroups: [] as CombinedGroupDoc[],
+      orders: [] as OrderDoc[],
+      bills: [] as BillDoc[],
+      notifications: [] as NotificationDoc[],
+      menuItems: [] as MenuItemDoc[],
     };
-  }, []);
+    const readyFlags = {
+      branch: false,
+      tables: false,
+      sessions: false,
+      combinedGroups: false,
+      orders: false,
+      bills: false,
+      notifications: false,
+      menuItems: false,
+    };
 
-  // Real-time synchronization with Admin / Kitchen / Waiter updates
-  useEffect(() => {
-    const source = new EventSource("/api/reception/stream");
-    source.addEventListener("state", (event) => {
-      try {
-        const parsed = JSON.parse((event as MessageEvent<string>).data) as {
-          state?: ReceptionState;
-        };
-        if (parsed.state) {
-          setState(parsed.state);
-        }
-      } catch {
-        // Ignore malformed event payloads
+    const scheduleProject = () => {
+      if (closed) return;
+      if (projectTimer !== null) {
+        window.clearTimeout(projectTimer);
       }
-    });
-    return () => {
-      source.close();
+      projectTimer = window.setTimeout(() => {
+        if (closed) return;
+        const allReady = Object.values(readyFlags).every(Boolean);
+        if (!allReady) return;
+        setState(projectReceptionStateFromSnapshot(liveDocs));
+        setLoadError(null);
+        setIsLoading(false);
+      }, 40);
     };
-  }, []);
+
+    const start = async () => {
+      try {
+        const scope = await signInStaffClient();
+        if (closed) return;
+
+        const db = getFirebaseClientFirestore();
+        const branchDocRef = doc(
+          db,
+          "restaurants",
+          scope.restaurantId,
+          "branches",
+          scope.branchId,
+        );
+        const branchBase = [
+          "restaurants",
+          scope.restaurantId,
+          "branches",
+          scope.branchId,
+        ] as const;
+
+        const onListenerError = (label: string) => (err: { code?: string; message?: string }) => {
+          if (closed) return;
+          logRealtimeDiag("reception", `error:${label}`, {
+            code: err.code,
+            message: err.message,
+          });
+          console.error(`[realtime:reception] Listener "${label}" failed:`, err.code, err.message);
+          readyFlags[label as keyof typeof readyFlags] = true;
+          scheduleProject();
+        };
+
+        const trackSnapshot = (label: keyof typeof readyFlags, size: number) => {
+          const isInitial = !readyFlags[label];
+          readyFlags[label] = true;
+          logRealtimeDiag("reception", isInitial ? `initial:${label}` : `update:${label}`, {
+            docs: size,
+          });
+          scheduleProject();
+        };
+
+        logRealtimeDiag("reception", "subscribing", {
+          restaurantId: scope.restaurantId,
+          branchId: scope.branchId,
+        });
+
+        unsubs.push(
+          onSnapshot(
+            branchDocRef,
+            (snap) => {
+              if (closed) return;
+              liveDocs.branch = snap.exists() ? (snap.data() as BranchDoc) : null;
+              trackSnapshot("branch", snap.exists() ? 1 : 0);
+            },
+            onListenerError("branch"),
+          ),
+        );
+
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, ...branchBase, "tables"),
+              where("isActive", "==", true),
+            ),
+            (snap) => {
+              if (closed) return;
+              liveDocs.tables = snap.docs.map((d) => d.data() as TableDoc);
+              trackSnapshot("tables", snap.size);
+            },
+            onListenerError("tables"),
+          ),
+        );
+
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, ...branchBase, "tableSessions"),
+              where("status", "==", "active"),
+            ),
+            (snap) => {
+              if (closed) return;
+              liveDocs.sessions = snap.docs.map(
+                (d) => d.data() as TableSessionDoc,
+              );
+              trackSnapshot("sessions", snap.size);
+            },
+            onListenerError("sessions"),
+          ),
+        );
+
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, ...branchBase, "combinedGroups")),
+            (snap) => {
+              if (closed) return;
+              liveDocs.combinedGroups = snap.docs.map(
+                (d) => d.data() as CombinedGroupDoc,
+              );
+              trackSnapshot("combinedGroups", snap.size);
+            },
+            onListenerError("combinedGroups"),
+          ),
+        );
+
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, ...branchBase, "orders"),
+              where("paid", "==", false),
+              limit(150),
+            ),
+            (snap) => {
+              if (closed) return;
+              liveDocs.orders = snap.docs.map((d) => d.data() as OrderDoc);
+              trackSnapshot("orders", snap.size);
+            },
+            onListenerError("orders"),
+          ),
+        );
+
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, ...branchBase, "bills"),
+              where("status", "!=", "paid"),
+              limit(150),
+            ),
+            (snap) => {
+              if (closed) return;
+              liveDocs.bills = snap.docs.map((d) => d.data() as BillDoc);
+              trackSnapshot("bills", snap.size);
+            },
+            onListenerError("bills"),
+          ),
+        );
+
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, ...branchBase, "notifications"),
+              orderBy("createdAt", "desc"),
+              limit(50),
+            ),
+            (snap) => {
+              if (closed) return;
+              liveDocs.notifications = snap.docs.map(
+                (d) => d.data() as NotificationDoc,
+              );
+              trackSnapshot("notifications", snap.size);
+            },
+            onListenerError("notifications"),
+          ),
+        );
+
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, ...branchBase, "menuItems"),
+              where("isAvailable", "==", true),
+            ),
+            (snap) => {
+              if (closed) return;
+              liveDocs.menuItems = snap.docs.map((d) => d.data() as MenuItemDoc);
+              trackSnapshot("menuItems", snap.size);
+            },
+            onListenerError("menuItems"),
+          ),
+        );
+      } catch (err) {
+        logRealtimeDiag("reception", "auth-or-init-error", {
+          message: err instanceof Error ? err.message : "unknown",
+        });
+        console.error("[realtime:reception] Failed to start listeners:", err);
+        if (!closed) {
+          void fetchState();
+        }
+      }
+    };
+
+    void start();
+
+    return () => {
+      closed = true;
+      if (projectTimer !== null) {
+        window.clearTimeout(projectTimer);
+      }
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }, [fetchState]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -321,19 +527,6 @@ export function ReceptionWorkspace() {
     return true;
   };
 
-  const handleGenerateBill = async (orderId: string): Promise<boolean> => {
-    const res = await postJson("/api/reception/tables/action", "POST", {
-      action: "generate-bill",
-      orderId,
-    });
-    if (!res.ok) {
-      pushToast("error", res.error);
-      return false;
-    }
-    pushToast("success", "Official bill generated.");
-    return true;
-  };
-
   const handleWaiterAction = async (
     targetType: "table" | "group",
     targetId: string,
@@ -404,6 +597,12 @@ export function ReceptionWorkspace() {
       );
       return true;
     }
+    if (res.data.paymentStatus === "succeeded") {
+      setBillTarget(null);
+      setSelectedTarget(null);
+      pushToast("success", "Payment recorded and table released.");
+      return true;
+    }
     if (amountRupees !== undefined) {
       pushToast(
         "success",
@@ -414,6 +613,83 @@ export function ReceptionWorkspace() {
       pushToast("success", "Bill settled and session closed.");
     }
     return true;
+  };
+
+  const handleInitiateOnlinePayment = async (input: {
+    orderId: string;
+    delivery: "whatsapp" | "print";
+    whatsappNumber?: string;
+    idempotencyKey?: string;
+  }): Promise<{
+    billId: string;
+    paymentId: string;
+    amountPaise: number;
+    upiUri: string;
+    paymentUrl: string;
+  } | null> => {
+    const res = await postJson<{
+      state?: ReceptionState;
+      billId: string;
+      paymentId: string;
+      amountPaise: number;
+      upiUri: string;
+      paymentUrl: string;
+      error?: string;
+    }>("/api/reception/tables/action", "POST", {
+      action: "initiate-online-payment",
+      ...input,
+    });
+    if (!res.ok) {
+      pushToast("error", res.error);
+      return null;
+    }
+    pushToast(
+      "success",
+      "Online payment link generated (awaiting verified gateway confirmation).",
+    );
+    return {
+      billId: res.data.billId,
+      paymentId: res.data.paymentId,
+      amountPaise: res.data.amountPaise,
+      upiUri: res.data.upiUri,
+      paymentUrl: res.data.paymentUrl,
+    };
+  };
+
+  const handleVerifyOnlinePayment = async (
+    billId: string,
+    paymentId: string,
+  ): Promise<{
+    paymentStatus: "pending" | "succeeded" | "failed" | "expired";
+  } | null> => {
+    const res = await postJson<{
+      state?: ReceptionState;
+      paymentStatus: "pending" | "succeeded" | "failed" | "expired";
+      error?: string;
+    }>("/api/reception/tables/action", "POST", {
+      action: "verify-online-payment",
+      billId,
+      paymentId,
+    });
+    if (!res.ok) {
+      return null;
+    }
+    if (res.data.paymentStatus === "succeeded") {
+      setBillTarget(null);
+      setSelectedTarget(null);
+      pushToast("success", "Online payment verified and table released.");
+    } else if (
+      res.data.paymentStatus === "failed" ||
+      res.data.paymentStatus === "expired"
+    ) {
+      pushToast(
+        "error",
+        res.data.paymentStatus === "expired"
+          ? "Payment link expired. Please generate a new payment link or collect Cash."
+          : "Online payment failed. Please retry or collect Cash.",
+      );
+    }
+    return { paymentStatus: res.data.paymentStatus };
   };
 
   const handleReleaseTable = async (
@@ -470,13 +746,15 @@ export function ReceptionWorkspace() {
 
   return (
     <div className="flex min-h-dvh flex-col bg-bg text-ink">
-      <ReceptionHeader
-        searchQuery={searchQuery}
-        onChangeSearchQuery={setSearchQuery}
-        operatingStatus={state.operatingStatus}
-      />
+      <div className="print:hidden">
+        <ReceptionHeader
+          searchQuery={searchQuery}
+          onChangeSearchQuery={setSearchQuery}
+          operatingStatus={state.operatingStatus}
+        />
+      </div>
 
-      <main className="mx-auto flex w-full max-w-[1600px] flex-1 p-4 sm:p-5 lg:p-6">
+      <main className="mx-auto flex w-full max-w-[1600px] flex-1 p-4 sm:p-5 lg:p-6 print:hidden">
         <FloorMap
           state={state}
           floorFilter={floorFilter}
@@ -502,27 +780,29 @@ export function ReceptionWorkspace() {
         />
       </main>
 
-      <TableDetailDrawer
-        state={state}
-        selectedTarget={selectedTarget}
-        onClose={() => setSelectedTarget(null)}
-        isMutating={isMutating}
-        onAssignTable={handleAssignTable}
-        onAddOrderItem={handleAddOrderItem}
-        onUpdateOrderItemQty={handleUpdateOrderItemQty}
-        onReleaseTable={handleReleaseTable}
-        onStartCombineFromTable={(tableId) => {
-          setSelectedTarget(null);
-          setCombineMode(true);
-          setCombineSelection([tableId]);
-        }}
-        onSplitGroup={handleSplitGroup}
-        onOpenBill={(target) => {
-          setSelectedTarget(null);
-          setBillTarget(target);
-        }}
-        onWaiterAction={handleWaiterAction}
-      />
+      <div className="print:hidden">
+        <TableDetailDrawer
+          state={state}
+          selectedTarget={selectedTarget}
+          onClose={() => setSelectedTarget(null)}
+          isMutating={isMutating}
+          onAssignTable={handleAssignTable}
+          onAddOrderItem={handleAddOrderItem}
+          onUpdateOrderItemQty={handleUpdateOrderItemQty}
+          onReleaseTable={handleReleaseTable}
+          onStartCombineFromTable={(tableId) => {
+            setSelectedTarget(null);
+            setCombineMode(true);
+            setCombineSelection([tableId]);
+          }}
+          onSplitGroup={handleSplitGroup}
+          onOpenBill={(target) => {
+            setSelectedTarget(null);
+            setBillTarget(target);
+          }}
+          onWaiterAction={handleWaiterAction}
+        />
+      </div>
 
       <BillSidebar
         state={state}
@@ -530,9 +810,10 @@ export function ReceptionWorkspace() {
         onClose={() => setBillTarget(null)}
         isMutating={isMutating}
         onAddOrderItem={handleAddOrderItem}
-        onGenerateBill={handleGenerateBill}
         onApplyDiscount={handleApplyDiscount}
         onSettleBill={handleSettleBill}
+        onInitiateOnlinePayment={handleInitiateOnlinePayment}
+        onVerifyOnlinePayment={handleVerifyOnlinePayment}
       />
     </div>
   );

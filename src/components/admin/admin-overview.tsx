@@ -1,6 +1,8 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { collection, limit, onSnapshot, query, where } from "firebase/firestore";
 import { motion } from "motion/react";
 import {
   ArrowUpRight,
@@ -10,11 +12,107 @@ import {
   UtensilsCrossed,
 } from "lucide-react";
 import { useAdminContext } from "@/components/admin/admin-shell";
+import { getFirebaseClientFirestore } from "@/lib/firebase/client";
+import { signInStaffClient } from "@/lib/firebase/client-listeners";
 import { EASE_OUT_EXPO } from "@/lib/motion";
 
 export function AdminOverview() {
   const { data } = useAdminContext();
-  const { overview } = data;
+  const [liveCounts, setLiveCounts] = useState<{
+    totalTables?: number;
+    occupiedTables?: number;
+    availableTables?: number;
+    totalMenuItems?: number;
+    availableMenuItems?: number;
+  }>({});
+
+  useEffect(() => {
+    let closed = false;
+    const unsubs: Array<() => void> = [];
+
+    const start = async () => {
+      try {
+        const scope = await signInStaffClient();
+        if (closed) return;
+        const db = getFirebaseClientFirestore();
+        const branchBase = [
+          "restaurants",
+          scope.restaurantId,
+          "branches",
+          scope.branchId,
+        ] as const;
+
+        let isInitialTables = true;
+        unsubs.push(
+          onSnapshot(
+            query(
+              collection(db, ...branchBase, "tables"),
+              where("isActive", "==", true),
+            ),
+            (snap) => {
+              if (closed) return;
+              if (isInitialTables) {
+                isInitialTables = false;
+                return;
+              }
+              const docs = snap.docs.map((d) => d.data() as { status?: string });
+              const occupied = docs.filter((t) => t.status === "occupied").length;
+              setLiveCounts((prev) => ({
+                ...prev,
+                totalTables: docs.length,
+                occupiedTables: occupied,
+                availableTables: docs.length - occupied,
+              }));
+            },
+          ),
+        );
+
+        let isInitialMenu = true;
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, ...branchBase, "menuItems"), limit(200)),
+            (snap) => {
+              if (closed) return;
+              if (isInitialMenu) {
+                isInitialMenu = false;
+                return;
+              }
+              const docs = snap.docs.map(
+                (d) => d.data() as { isAvailable?: boolean },
+              );
+              setLiveCounts((prev) => ({
+                ...prev,
+                totalMenuItems: docs.length,
+                availableMenuItems: docs.filter((m) => m.isAvailable !== false)
+                  .length,
+              }));
+            },
+          ),
+        );
+      } catch {
+        // Initial overview stats already loaded
+      }
+    };
+
+    void start();
+    return () => {
+      closed = true;
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }, []);
+
+  const overview = {
+    ...data.overview,
+    totalTables: liveCounts.totalTables ?? data.overview.totalTables,
+    occupiedTables: liveCounts.occupiedTables ?? data.overview.occupiedTables,
+    availableTables:
+      liveCounts.availableTables ?? data.overview.availableTables,
+    totalMenuItems: liveCounts.totalMenuItems ?? data.overview.totalMenuItems,
+    availableMenuItems:
+      liveCounts.availableMenuItems ?? data.overview.availableMenuItems,
+  };
 
   const metrics = [
     {

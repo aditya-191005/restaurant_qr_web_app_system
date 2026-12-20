@@ -7,7 +7,8 @@ import {
 } from "firebase/firestore";
 import { getFirebaseClientEnv } from "./env";
 
-let emulatorsConnected = false;
+let authEmulatorConnected = false;
+let firestoreEmulatorConnected = false;
 
 export function getFirebaseClientApp(): FirebaseApp {
   if (getApps().length > 0) {
@@ -28,10 +29,15 @@ export function getFirebaseClientAuth(): Auth {
   const app = getFirebaseClientApp();
   const auth = getAuth(app);
   const env = getFirebaseClientEnv();
-  if (env.useEmulator && !emulatorsConnected && typeof window !== "undefined") {
+  if (
+    env.useEmulator &&
+    !authEmulatorConnected &&
+    typeof window !== "undefined"
+  ) {
     connectAuthEmulator(auth, "http://127.0.0.1:9099", {
       disableWarnings: true,
     });
+    authEmulatorConnected = true;
   }
   return auth;
 }
@@ -40,9 +46,13 @@ export function getFirebaseClientFirestore(): Firestore {
   const app = getFirebaseClientApp();
   const db = getFirestore(app);
   const env = getFirebaseClientEnv();
-  if (env.useEmulator && !emulatorsConnected && typeof window !== "undefined") {
+  if (
+    env.useEmulator &&
+    !firestoreEmulatorConnected &&
+    typeof window !== "undefined"
+  ) {
     connectFirestoreEmulator(db, "127.0.0.1", 8080);
-    emulatorsConnected = true;
+    firestoreEmulatorConnected = true;
   }
   return db;
 }

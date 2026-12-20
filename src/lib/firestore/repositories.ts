@@ -17,6 +17,7 @@ import {
   orderDocPath,
   ordersCollectionPath,
   paymentDocPath,
+  paymentsCollectionPath,
   staffCollectionPath,
   staffDocPath,
   tableDocPath,
@@ -124,6 +125,100 @@ export interface AdminOverviewStats {
   availableMenuItems: number;
   activeStaffMembers: number;
   totalStaffAccounts: number;
+}
+
+export interface AdminOrderSummary {
+  totalOrders: number;
+  newOrders: number;
+  preparingOrders: number;
+  readyOrders: number;
+  completedOrders: number;
+  cancelledOrders: number;
+}
+
+export interface AdminOrderListItem {
+  id: string;
+  orderNumber: string;
+  sessionId: string;
+  tableId?: string;
+  combinedGroupId?: string;
+  tableLabel: string;
+  customerName?: string;
+  customerPhone?: string;
+  items: OrderItemSnapshot[];
+  itemCount: number;
+  totalAmountPaise: number;
+  paidAmountPaise: number;
+  outstandingPaise: number;
+  paymentStatus: "paid" | "unpaid" | "partially_paid" | "refunded";
+  status: "queued" | "preparing" | "ready" | "served" | "cancelled";
+  createdAt: number;
+}
+
+export interface AdminOrderDetail {
+  order: AdminOrderListItem & {
+    specialInstructions?: string;
+    allergyWarning?: string;
+    prepStartedAt?: number;
+    readyAt?: number;
+    servedAt?: number;
+    cancelledAt?: number;
+  };
+  financials: {
+    subtotalPaise: number;
+    taxBps: number;
+    taxPaise: number;
+    discountPaise: number;
+    finalPayablePaise: number;
+    paidAmountPaise: number;
+    outstandingPaise: number;
+  };
+  session: {
+    id: string;
+    status: "active" | "closed";
+    openedAt: number;
+    closedAt?: number;
+    tableIds: string[];
+    tableNumbers: string[];
+    combinedGroupId?: string;
+    combinedGroupLabel?: string;
+  } | null;
+  payments: Array<{
+    id: string;
+    billId: string;
+    method: "card" | "cash" | "upi";
+    status: "pending" | "succeeded" | "failed" | "expired";
+    amountPaise: number;
+    providerReference?: string;
+    processedByStaffId: string;
+    createdAt: number;
+  }>;
+  relatedBills: Array<{
+    id: string;
+    status: "unpaid" | "partially_paid" | "paid";
+    originalSubtotalPaise: number;
+    taxBps: number;
+    taxPaise: number;
+    discountPaise: number;
+    finalPayablePaise: number;
+    paidAmountPaise: number;
+    createdAt: number;
+    paidAt?: number;
+  }>;
+  sessionOrders: Array<{
+    id: string;
+    orderNumber: string;
+    status: "queued" | "preparing" | "ready" | "served" | "cancelled";
+    totalAmountPaise: number;
+    paid: boolean;
+    createdAt: number;
+  }>;
+  timeline: Array<{
+    key: string;
+    label: string;
+    timestamp?: number;
+    completed: boolean;
+  }>;
 }
 
 export interface FirestoreReadWriteAdapter {
@@ -1338,6 +1433,14 @@ export class MiseRepositories {
       const session = tableSessionDocSchema.parse(rawSess);
       assertTenantScope(scope, session);
 
+      if (session.status === "closed") {
+        throw new RepositoryError(
+          409,
+          "SESSION_ALREADY_CLOSED",
+          "Table session is already closed.",
+        );
+      }
+
       const unpaidBills = await tx.queryCollection<unknown>(
         billsCollectionPath(scope.restaurantId, scope.branchId),
         [
@@ -1351,6 +1454,19 @@ export class MiseRepositories {
           "UNPAID_BILL_BLOCKS_RELEASE",
           "Cannot release table session while an unpaid or pending bill exists.",
         );
+      }
+
+      // Read all table documents before performing any transaction writes
+      const tablesToRelease: { path: string; table: TableDoc }[] = [];
+      for (const tid of session.tableIds) {
+        const tPath = tableDocPath(scope.restaurantId, scope.branchId, tid);
+        const rawTable = await tx.getDoc<unknown>(tPath);
+        if (rawTable) {
+          tablesToRelease.push({
+            path: tPath,
+            table: tableDocSchema.parse(rawTable),
+          });
+        }
       }
 
       const closedSession: TableSessionDoc = {
@@ -1373,20 +1489,15 @@ export class MiseRepositories {
         );
       }
 
-      for (const tid of session.tableIds) {
-        const tPath = tableDocPath(scope.restaurantId, scope.branchId, tid);
-        const rawTable = await tx.getDoc<unknown>(tPath);
-        if (rawTable) {
-          const t = tableDocSchema.parse(rawTable);
-          const nextTable: TableDoc = {
-            ...t,
-            status: "available",
-            activeSessionId: undefined,
-            combinedGroupId: undefined,
-            updatedAt: now,
-          };
-          await tx.setDoc(tPath, nextTable);
-        }
+      for (const { path: tPath, table: t } of tablesToRelease) {
+        const nextTable: TableDoc = {
+          ...t,
+          status: "available",
+          activeSessionId: undefined,
+          combinedGroupId: undefined,
+          updatedAt: now,
+        };
+        await tx.setDoc(tPath, nextTable);
       }
 
       if (actor) {
@@ -2147,8 +2258,11 @@ export class MiseRepositories {
       method: "card" | "cash" | "upi";
       processedByStaffId: string;
       amountPaise?: number;
-      paymentStatus?: "succeeded" | "pending" | "failed";
+      paymentStatus?: "succeeded" | "pending" | "failed" | "expired";
       providerReference?: string;
+      paymentUrl?: string;
+      upiUri?: string;
+      expiresAt?: number;
       paymentAttemptId?: string;
       verification?:
         | {
@@ -2364,7 +2478,10 @@ export class MiseRepositories {
 
           const nextIdem = idempotencyRecordSchema.parse({
             ...existingIdem,
-            status: paymentStatus === "failed" ? "failed" : "completed",
+            status:
+              paymentStatus === "failed" || paymentStatus === "expired"
+                ? "failed"
+                : "completed",
           });
 
           // Read associated orders before writes if fully settled
@@ -2435,6 +2552,9 @@ export class MiseRepositories {
         idempotencyKey: input.idempotencyKey,
         providerReference:
           input.providerReference ?? input.verification?.providerReference,
+        paymentUrl: input.paymentUrl,
+        upiUri: input.upiUri,
+        expiresAt: input.expiresAt,
         amountPaise: attemptAmountPaise,
         method: input.method,
         status: paymentStatus,
@@ -2478,7 +2598,7 @@ export class MiseRepositories {
           input.providerReference ?? input.verification?.providerReference,
         paymentAttemptId: input.paymentAttemptId,
         status:
-          paymentStatus === "failed"
+          paymentStatus === "failed" || paymentStatus === "expired"
             ? "failed"
             : paymentStatus === "pending"
               ? "in_progress"
@@ -2589,9 +2709,23 @@ export class MiseRepositories {
     });
   }
 
+  async getBillPaymentById(
+    scope: TenantScope,
+    billId: string,
+    paymentId: string,
+  ): Promise<PaymentDoc | null> {
+    const raw = await this.db.getDoc<unknown>(
+      paymentDocPath(scope.restaurantId, scope.branchId, billId, paymentId),
+    );
+    if (!raw) return null;
+    const payment = paymentDocSchema.parse(raw);
+    assertTenantScope(scope, payment);
+    return payment;
+  }
+
   async getReceptionSnapshot(
     scope: TenantScope,
-    now: number = Date.now(),
+    _now: number = Date.now(),
   ): Promise<{
     branch: BranchDoc | null;
     tables: TableDoc[];
@@ -2599,11 +2733,11 @@ export class MiseRepositories {
     sessions: TableSessionDoc[];
     orders: OrderDoc[];
     bills: BillDoc[];
+    pendingPayments: PaymentDoc[];
     menuItems: MenuItemDoc[];
     notifications: NotificationDoc[];
   }> {
-    await this.cleanupExpiredCombinedGroupsTransaction(scope, now);
-
+    void _now;
     const [
       branch,
       tables,
@@ -2625,13 +2759,19 @@ export class MiseRepositories {
       ),
       this.db.queryCollection<unknown>(
         ordersCollectionPath(scope.restaurantId, scope.branchId),
+        [{ field: "paid", op: "==", value: false }],
+        { limit: 150 },
       ),
       this.db.queryCollection<unknown>(
         billsCollectionPath(scope.restaurantId, scope.branchId),
+        [{ field: "status", op: "!=", value: "paid" }],
+        { limit: 150 },
       ),
       this.listMenuItems(scope),
       this.db.queryCollection<unknown>(
         notificationsCollectionPath(scope.restaurantId, scope.branchId),
+        [],
+        { orderBy: { field: "createdAt", direction: "desc" }, limit: 50 },
       ),
     ]);
 
@@ -2654,6 +2794,20 @@ export class MiseRepositories {
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 50);
 
+    const paymentLists = await Promise.all(
+      bills.map((b) =>
+        this.db.queryCollection<unknown>(
+          paymentsCollectionPath(scope.restaurantId, scope.branchId, b.id),
+          [{ field: "status", op: "==", value: "pending" }],
+          { limit: 5 },
+        ),
+      ),
+    );
+    const pendingPayments = paymentLists
+      .flat()
+      .map((r) => paymentDocSchema.parse(r))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
     return {
       branch,
       tables,
@@ -2661,6 +2815,7 @@ export class MiseRepositories {
       sessions,
       orders,
       bills,
+      pendingPayments,
       menuItems,
       notifications,
     };
@@ -3685,6 +3840,14 @@ export class MiseRepositories {
       const session = tableSessionDocSchema.parse(rawSess);
       assertTenantScope(scope, session);
 
+      if (session.status === "closed") {
+        throw new RepositoryError(
+          409,
+          "SESSION_ALREADY_CLOSED",
+          "Table session is already closed.",
+        );
+      }
+
       if (!session.assistanceRequested) {
         throw new RepositoryError(
           409,
@@ -3926,6 +4089,13 @@ export class MiseRepositories {
 
     const orders = rawOrders
       .map((r) => orderDocSchema.parse(r))
+      .filter(
+        (
+          o,
+        ): o is typeof o & {
+          status: "queued" | "preparing" | "ready" | "served";
+        } => o.status !== "cancelled",
+      )
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 50)
       .map((o) => ({
@@ -4083,6 +4253,7 @@ export class MiseRepositories {
       }
       const session = tableSessionDocSchema.parse(rawSess);
       assertTenantScope(scope, session);
+
       if (
         session.status !== "active" ||
         !session.tableIds.includes(input.tableId)
@@ -4267,6 +4438,7 @@ export class MiseRepositories {
       }
       const session = tableSessionDocSchema.parse(rawSess);
       assertTenantScope(scope, session);
+
       if (
         session.status !== "active" ||
         !session.tableIds.includes(input.tableId)
@@ -4312,6 +4484,471 @@ export class MiseRepositories {
 
       return nextSession;
     });
+  }
+
+  /* ---- Admin Order Management ---- */
+  async listAdminOrders(
+    scope: TenantScope,
+    input: {
+      page?: number;
+      pageSize?: number;
+      status?: "all" | "queued" | "preparing" | "ready" | "served" | "cancelled";
+      paymentStatus?: "all" | "paid" | "unpaid" | "partially_paid";
+      dateFrom?: number;
+      dateTo?: number;
+      search?: string;
+      sort?: "newest" | "oldest" | "amount_desc" | "amount_asc";
+    } = {},
+  ): Promise<{
+    summary: AdminOrderSummary;
+    items: AdminOrderListItem[];
+    pagination: {
+      page: number;
+      pageSize: number;
+      totalItems: number;
+      totalPages: number;
+    };
+  }> {
+    const page = Math.max(1, input.page ?? 1);
+    const pageSize = Math.min(50, Math.max(1, input.pageSize ?? 15));
+    const statusFilter = input.status ?? "all";
+    const paymentFilter = input.paymentStatus ?? "all";
+    const searchLower = input.search?.trim().toLowerCase() ?? "";
+    const sort = input.sort ?? "newest";
+
+    const ordersPath = ordersCollectionPath(scope.restaurantId, scope.branchId);
+    const filters: QueryFilter[] = [];
+    if (statusFilter !== "all") {
+      filters.push({ field: "status", op: "==", value: statusFilter });
+    }
+    if (paymentFilter === "paid") {
+      filters.push({ field: "paid", op: "==", value: true });
+    }
+
+    const [branch, rawOrders] = await Promise.all([
+      this.getBranch(scope),
+      this.db.queryCollection<unknown>(ordersPath, filters, {
+        orderBy: {
+          field: "createdAt",
+          direction: sort === "oldest" ? "asc" : "desc",
+        },
+        limit: 300,
+      }),
+    ]);
+
+    const defaultTaxBps = branch?.defaultTaxBps ?? 500;
+    const allFetchedOrders = rawOrders.map((r) => orderDocSchema.parse(r));
+
+    // Batch-load bills for fetched orders' sessions/orders to get accurate amounts & partial payment statuses
+    const billLookups = await Promise.all(
+      allFetchedOrders.map((o) =>
+        this.db.getDoc<unknown>(
+          billDocPath(scope.restaurantId, scope.branchId, `bill_${o.id}`),
+        ),
+      ),
+    );
+    const billByOrderId = new Map<string, BillDoc>();
+    for (const rawBill of billLookups) {
+      if (rawBill) {
+        const b = billDocSchema.parse(rawBill);
+        billByOrderId.set(b.orderId, b);
+      }
+    }
+
+    const enriched: AdminOrderListItem[] = allFetchedOrders.map((o) => {
+      const bill = billByOrderId.get(o.id);
+      const subtotalPaise = o.items.reduce(
+        (sum, it) => sum + it.pricePaise * it.qty,
+        0,
+      );
+      const totalAmountPaise =
+        o.status === "cancelled"
+          ? 0
+          : bill
+            ? bill.finalPayablePaise
+            : subtotalPaise + calculateTaxPaise(subtotalPaise, defaultTaxBps);
+      const paidAmountPaise = bill?.paidAmountPaise ?? (o.paid ? totalAmountPaise : 0);
+      const outstandingPaise =
+        o.status === "cancelled"
+          ? 0
+          : Math.max(0, totalAmountPaise - paidAmountPaise);
+      const paymentStatus: AdminOrderListItem["paymentStatus"] =
+        bill?.status === "paid" || o.paid
+          ? "paid"
+          : bill?.status === "partially_paid"
+            ? "partially_paid"
+            : "unpaid";
+
+      return {
+        id: o.id,
+        orderNumber: o.orderNumber,
+        sessionId: o.sessionId,
+        tableId: o.tableId,
+        combinedGroupId: o.combinedGroupId,
+        tableLabel: o.tableLabel,
+        customerName: o.customerName,
+        customerPhone: o.customerPhone,
+        items: o.items,
+        itemCount: o.items.reduce((sum, it) => sum + it.qty, 0),
+        totalAmountPaise,
+        paidAmountPaise,
+        outstandingPaise,
+        paymentStatus,
+        status: o.status,
+        createdAt: o.createdAt,
+      };
+    });
+
+    // Apply date, search, and paymentStatus filters
+    const filteredBase = enriched.filter((item) => {
+      if (input.dateFrom !== undefined && item.createdAt < input.dateFrom) {
+        return false;
+      }
+      if (input.dateTo !== undefined && item.createdAt > input.dateTo) {
+        return false;
+      }
+      if (paymentFilter !== "all" && item.paymentStatus !== paymentFilter) {
+        return false;
+      }
+      if (searchLower) {
+        const hay = [
+          item.orderNumber,
+          item.id,
+          item.tableLabel,
+          item.customerName ?? "",
+          item.customerPhone ?? "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+      return true;
+    });
+
+    // Compute overview summary from real DB counts when unfiltered, or from filtered records when filtered
+    let summary: AdminOrderSummary;
+    const hasCustomFilters =
+      statusFilter !== "all" ||
+      paymentFilter !== "all" ||
+      input.dateFrom !== undefined ||
+      input.dateTo !== undefined ||
+      searchLower.length > 0;
+
+    if (!hasCustomFilters) {
+      const [totalOrders, newOrders, preparingOrders, readyOrders, completedOrders, cancelledOrders] =
+        await Promise.all([
+          this.db.countCollection(ordersPath),
+          this.db.countCollection(ordersPath, [
+            { field: "status", op: "==", value: "queued" },
+          ]),
+          this.db.countCollection(ordersPath, [
+            { field: "status", op: "==", value: "preparing" },
+          ]),
+          this.db.countCollection(ordersPath, [
+            { field: "status", op: "==", value: "ready" },
+          ]),
+          this.db.countCollection(ordersPath, [
+            { field: "status", op: "==", value: "served" },
+          ]),
+          this.db.countCollection(ordersPath, [
+            { field: "status", op: "==", value: "cancelled" },
+          ]),
+        ]);
+      summary = {
+        totalOrders,
+        newOrders,
+        preparingOrders,
+        readyOrders,
+        completedOrders,
+        cancelledOrders,
+      };
+    } else {
+      summary = {
+        totalOrders: filteredBase.length,
+        newOrders: filteredBase.filter((o) => o.status === "queued").length,
+        preparingOrders: filteredBase.filter((o) => o.status === "preparing")
+          .length,
+        readyOrders: filteredBase.filter((o) => o.status === "ready").length,
+        completedOrders: filteredBase.filter((o) => o.status === "served")
+          .length,
+        cancelledOrders: filteredBase.filter((o) => o.status === "cancelled")
+          .length,
+      };
+    }
+
+    const sorted = [...filteredBase].sort((a, b) => {
+      if (sort === "oldest") return a.createdAt - b.createdAt;
+      if (sort === "amount_desc") return b.totalAmountPaise - a.totalAmountPaise;
+      if (sort === "amount_asc") return a.totalAmountPaise - b.totalAmountPaise;
+      return b.createdAt - a.createdAt;
+    });
+
+    const totalItems = sorted.length;
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const startIdx = (safePage - 1) * pageSize;
+    const items = sorted.slice(startIdx, startIdx + pageSize);
+
+    return {
+      summary,
+      items,
+      pagination: {
+        page: safePage,
+        pageSize,
+        totalItems,
+        totalPages,
+      },
+    };
+  }
+
+  async getAdminOrderDetail(
+    scope: TenantScope,
+    orderId: string,
+  ): Promise<AdminOrderDetail> {
+    const rawOrder = await this.db.getDoc<unknown>(
+      orderDocPath(scope.restaurantId, scope.branchId, orderId),
+    );
+    if (!rawOrder) {
+      throw new RepositoryError(404, "ORDER_NOT_FOUND", "Order not found.");
+    }
+    const order = orderDocSchema.parse(rawOrder);
+    assertTenantScope(scope, order);
+
+    const [branch, rawSession, rawSessionOrders, rawSessionBills] =
+      await Promise.all([
+        this.getBranch(scope),
+        this.db.getDoc<unknown>(
+          tableSessionDocPath(
+            scope.restaurantId,
+            scope.branchId,
+            order.sessionId,
+          ),
+        ),
+        this.db.queryCollection<unknown>(
+          ordersCollectionPath(scope.restaurantId, scope.branchId),
+          [{ field: "sessionId", op: "==", value: order.sessionId }],
+          { orderBy: { field: "createdAt", direction: "desc" }, limit: 50 },
+        ),
+        this.db.queryCollection<unknown>(
+          billsCollectionPath(scope.restaurantId, scope.branchId),
+          [{ field: "sessionId", op: "==", value: order.sessionId }],
+        ),
+      ]);
+
+    const defaultTaxBps = branch?.defaultTaxBps ?? 500;
+    const sessionDoc = rawSession
+      ? tableSessionDocSchema.parse(rawSession)
+      : null;
+
+    const tableDocs = sessionDoc
+      ? await Promise.all(
+          sessionDoc.tableIds.map((tid) =>
+            this.db.getDoc<unknown>(
+              tableDocPath(scope.restaurantId, scope.branchId, tid),
+            ),
+          ),
+        )
+      : [];
+    const tableNumbers = tableDocs
+      .filter((t): t is Record<string, unknown> => Boolean(t))
+      .map((t) => tableDocSchema.parse(t).number);
+
+    const rawGroup = sessionDoc?.combinedGroupId
+      ? await this.db.getDoc<unknown>(
+          combinedGroupDocPath(
+            scope.restaurantId,
+            scope.branchId,
+            sessionDoc.combinedGroupId,
+          ),
+        )
+      : null;
+    const groupDoc = rawGroup ? combinedGroupDocSchema.parse(rawGroup) : null;
+
+    const sessionOrders = rawSessionOrders
+      .map((r) => orderDocSchema.parse(r))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const relatedBills = rawSessionBills
+      .map((r) => billDocSchema.parse(r))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const paymentArrays = await Promise.all(
+      relatedBills.map((b) =>
+        this.db.queryCollection<unknown>(
+          paymentsCollectionPath(scope.restaurantId, scope.branchId, b.id),
+        ),
+      ),
+    );
+    const payments = paymentArrays
+      .flat()
+      .map((r) => paymentDocSchema.parse(r))
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((p) => ({
+        id: p.id,
+        billId: p.billId,
+        method: p.method,
+        status: p.status,
+        amountPaise: p.amountPaise,
+        providerReference: p.providerReference,
+        processedByStaffId: p.processedByStaffId,
+        createdAt: p.createdAt,
+      }));
+
+    const primaryBill =
+      relatedBills.find(
+        (b) => b.orderId === order.id || b.orderIds?.includes(order.id),
+      ) ?? relatedBills[0];
+
+    const subtotalPaise = order.items.reduce(
+      (sum, it) => sum + it.pricePaise * it.qty,
+      0,
+    );
+    const taxBps = primaryBill?.taxBps ?? defaultTaxBps;
+    const taxPaise =
+      order.status === "cancelled"
+        ? 0
+        : primaryBill
+          ? primaryBill.taxPaise
+          : calculateTaxPaise(subtotalPaise, taxBps);
+    const discountPaise = primaryBill?.discountPaise ?? 0;
+    const finalPayablePaise =
+      order.status === "cancelled"
+        ? 0
+        : primaryBill
+          ? primaryBill.finalPayablePaise
+          : subtotalPaise + taxPaise;
+    const paidAmountPaise =
+      primaryBill?.paidAmountPaise ?? (order.paid ? finalPayablePaise : 0);
+    const outstandingPaise =
+      order.status === "cancelled"
+        ? 0
+        : Math.max(0, finalPayablePaise - paidAmountPaise);
+    const paymentStatus: AdminOrderListItem["paymentStatus"] =
+      primaryBill?.status === "paid" || order.paid
+        ? "paid"
+        : primaryBill?.status === "partially_paid"
+          ? "partially_paid"
+          : "unpaid";
+
+    const timeline: AdminOrderDetail["timeline"] = [
+      {
+        key: "placed",
+        label: "Order Placed",
+        timestamp: order.createdAt,
+        completed: true,
+      },
+      {
+        key: "preparing",
+        label: "Preparing in Kitchen",
+        timestamp: order.prepStartedAt,
+        completed:
+          order.status === "preparing" ||
+          order.status === "ready" ||
+          order.status === "served" ||
+          Boolean(order.prepStartedAt),
+      },
+      {
+        key: "ready",
+        label: "Ready to Serve",
+        timestamp: order.readyAt,
+        completed:
+          order.status === "ready" ||
+          order.status === "served" ||
+          Boolean(order.readyAt),
+      },
+      order.status === "cancelled"
+        ? {
+            key: "cancelled",
+            label: "Order Cancelled",
+            timestamp: order.cancelledAt,
+            completed: true,
+          }
+        : {
+            key: "served",
+            label: "Completed / Served",
+            timestamp: order.servedAt,
+            completed: order.status === "served",
+          },
+    ];
+
+    return {
+      order: {
+        id: order.id,
+        orderNumber: order.orderNumber,
+        sessionId: order.sessionId,
+        tableId: order.tableId,
+        combinedGroupId: order.combinedGroupId,
+        tableLabel: order.tableLabel,
+        customerName: order.customerName,
+        customerPhone: order.customerPhone,
+        items: order.items,
+        itemCount: order.items.reduce((sum, it) => sum + it.qty, 0),
+        totalAmountPaise: finalPayablePaise,
+        paidAmountPaise,
+        outstandingPaise,
+        paymentStatus,
+        status: order.status,
+        createdAt: order.createdAt,
+        specialInstructions: order.specialInstructions,
+        allergyWarning: order.allergyWarning,
+        prepStartedAt: order.prepStartedAt,
+        readyAt: order.readyAt,
+        servedAt: order.servedAt,
+        cancelledAt: order.cancelledAt,
+      },
+      financials: {
+        subtotalPaise,
+        taxBps,
+        taxPaise,
+        discountPaise,
+        finalPayablePaise,
+        paidAmountPaise,
+        outstandingPaise,
+      },
+      session: sessionDoc
+        ? {
+            id: sessionDoc.id,
+            status: sessionDoc.status,
+            openedAt: sessionDoc.openedAt,
+            closedAt: sessionDoc.closedAt,
+            tableIds: sessionDoc.tableIds,
+            tableNumbers,
+            combinedGroupId: sessionDoc.combinedGroupId,
+            combinedGroupLabel: groupDoc?.label,
+          }
+        : null,
+      payments,
+      relatedBills: relatedBills.map((b) => ({
+        id: b.id,
+        status: b.status,
+        originalSubtotalPaise: b.originalSubtotalPaise,
+        taxBps: b.taxBps,
+        taxPaise: b.taxPaise,
+        discountPaise: b.discountPaise,
+        finalPayablePaise: b.finalPayablePaise,
+        paidAmountPaise: b.paidAmountPaise ?? 0,
+        createdAt: b.createdAt,
+        paidAt: b.paidAt,
+      })),
+      sessionOrders: sessionOrders.map((so) => {
+        const soSub = so.items.reduce(
+          (sum, it) => sum + it.pricePaise * it.qty,
+          0,
+        );
+        return {
+          id: so.id,
+          orderNumber: so.orderNumber,
+          status: so.status,
+          totalAmountPaise:
+            so.status === "cancelled"
+              ? 0
+              : soSub + calculateTaxPaise(soSub, defaultTaxBps),
+          paid: so.paid,
+          createdAt: so.createdAt,
+        };
+      }),
+      timeline,
+    };
   }
 
   /* ---- Audit Logs ---- */

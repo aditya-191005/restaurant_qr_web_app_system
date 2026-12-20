@@ -187,3 +187,16 @@ html.theme-transitioning::view-transition-new(root) {
     background-color 9999s ease-out 0s,
     color 9999s ease-out 0s;
 }
+
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    height: auto !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+}

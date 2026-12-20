@@ -8,6 +8,9 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from "react";
+import { collection, limit, onSnapshot, query } from "firebase/firestore";
+import { getFirebaseClientFirestore } from "@/lib/firebase/client";
+import { signInStaffClient } from "@/lib/firebase/client-listeners";
 import {
   CheckCircle2,
   FolderPlus,
@@ -116,6 +119,124 @@ export function AdminMenuView() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    let closed = false;
+    const unsubs: Array<() => void> = [];
+
+    const start = async () => {
+      try {
+        const scope = await signInStaffClient();
+        if (closed) return;
+        const db = getFirebaseClientFirestore();
+        const branchBase = [
+          "restaurants",
+          scope.restaurantId,
+          "branches",
+          scope.branchId,
+        ] as const;
+
+        let isInitialItems = true;
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, ...branchBase, "menuItems"), limit(200)),
+            (snap) => {
+              if (closed) return;
+              if (isInitialItems) {
+                isInitialItems = false;
+                return;
+              }
+              const nextItems = snap.docs
+                .map((d) => {
+                  const m = d.data() as {
+                    id?: string;
+                    restaurantId?: string;
+                    branchId?: string;
+                    categoryId: string;
+                    name: string;
+                    description?: string;
+                    pricePaise: number;
+                    imageUrl?: string;
+                    isAvailable: boolean;
+                    createdAt: number;
+                    updatedAt: number;
+                  };
+                  return {
+                    id: m.id ?? d.id,
+                    restaurantId: m.restaurantId ?? scope.restaurantId,
+                    branchId: m.branchId ?? scope.branchId,
+                    categoryId: m.categoryId,
+                    name: m.name,
+                    description: m.description ?? "",
+                    pricePaise: m.pricePaise,
+                    imageUrl: m.imageUrl,
+                    isAvailable: m.isAvailable,
+                    createdAt: m.createdAt,
+                    updatedAt: m.updatedAt,
+                  };
+                })
+                .sort((a, b) => a.name.localeCompare(b.name));
+              setItems(nextItems);
+            },
+            (err) => {
+              console.error("[realtime:admin-menu] menuItems listener failed:", err.code, err.message);
+            },
+          ),
+        );
+
+        let isInitialCats = true;
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, ...branchBase, "menuCategories"), limit(50)),
+            (snap) => {
+              if (closed) return;
+              if (isInitialCats) {
+                isInitialCats = false;
+                return;
+              }
+              const nextCats = snap.docs
+                .map((d) => {
+                  const c = d.data() as {
+                    id?: string;
+                    restaurantId?: string;
+                    branchId?: string;
+                    name: string;
+                    description?: string;
+                    sortOrder?: number;
+                    createdAt?: number;
+                    updatedAt?: number;
+                  };
+                  return {
+                    id: c.id ?? d.id,
+                    restaurantId: c.restaurantId ?? scope.restaurantId,
+                    branchId: c.branchId ?? scope.branchId,
+                    name: c.name,
+                    description: c.description,
+                    sortOrder: c.sortOrder ?? 0,
+                    createdAt: c.createdAt ?? 0,
+                    updatedAt: c.updatedAt ?? 0,
+                  };
+                })
+                .sort((a, b) => a.sortOrder - b.sortOrder);
+              setCategories(nextCats);
+            },
+            (err) => {
+              console.error("[realtime:admin-menu] menuCategories listener failed:", err.code, err.message);
+            },
+          ),
+        );
+      } catch (err) {
+        console.error("[realtime:admin-menu] Failed to start listeners:", err);
+      }
+    };
+    void start();
+    return () => {
+      closed = true;
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }, [loadMenu]);
 
   const categoryMap = useMemo(
     () => new Map(categories.map((c) => [c.id, c.name])),

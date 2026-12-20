@@ -8,6 +8,12 @@ import {
   RepositoryError,
 } from "@/lib/firestore/repositories";
 import { rupeesToPaise } from "@/lib/firestore/schemas";
+import {
+  CashfreeGatewayError,
+  createCashfreePaymentLink,
+  fetchCashfreePaymentLinkStatus,
+  getCashfreeConfig,
+} from "@/lib/payments/cashfree";
 import { loadFirestoreReceptionState } from "@/lib/reception/firestore-projection";
 
 const actionSchema = z.discriminatedUnion("action", [
@@ -50,6 +56,18 @@ const actionSchema = z.discriminatedUnion("action", [
     idempotencyKey: z.string().trim().min(8).optional(),
     providerReference: z.string().trim().min(1).optional(),
     paymentAttemptId: z.string().trim().min(1).optional(),
+  }),
+  z.object({
+    action: z.literal("initiate-online-payment"),
+    orderId: z.string().trim().min(1),
+    delivery: z.enum(["whatsapp", "print"]),
+    whatsappNumber: z.string().trim().max(20).optional(),
+    idempotencyKey: z.string().trim().min(8).optional(),
+  }),
+  z.object({
+    action: z.literal("verify-online-payment"),
+    billId: z.string().trim().min(1),
+    paymentId: z.string().trim().min(1),
   }),
   z.object({
     action: z.enum(["request-staff-assistance", "resolve-staff-assistance"]),
@@ -135,15 +153,10 @@ export async function POST(request: Request) {
           body.orderId,
           actor,
         );
-        const amountPaise =
-          body.amountPaise !== undefined
-            ? body.amountPaise
-            : body.amountRupees !== undefined
-              ? rupeesToPaise(body.amountRupees)
-              : undefined;
 
         // Cash/manual payments may be recorded as succeeded by authorized staff;
         // online methods (card/upi) require verified provider confirmation and start as pending.
+        // Always use server-calculated outstanding balance rather than browser-submitted amounts.
         const initialPaymentStatus =
           body.paymentMethod === "cash" ? "succeeded" : "pending";
 
@@ -156,23 +169,212 @@ export async function POST(request: Request) {
               `idem_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
             method: body.paymentMethod,
             processedByStaffId: guard.session.staffId,
-            amountPaise,
+            amountPaise: undefined,
             paymentStatus: initialPaymentStatus,
             providerReference: body.providerReference,
             paymentAttemptId: body.paymentAttemptId,
           });
 
         if (updatedBill.status === "paid" && updatedBill.sessionId) {
-          await repos.closeSessionAndInvalidateCustomer(
-            scope,
-            updatedBill.sessionId,
-            Date.now(),
-            actor,
-          );
+          try {
+            await repos.closeSessionAndInvalidateCustomer(
+              scope,
+              updatedBill.sessionId,
+              Date.now(),
+              actor,
+            );
+          } catch (err) {
+            if (
+              !(
+                err instanceof RepositoryError &&
+                err.code === "SESSION_ALREADY_CLOSED"
+              )
+            ) {
+              throw err;
+            }
+          }
         }
 
         const state = await loadFirestoreReceptionState(repos, scope);
         return NextResponse.json({ state, paymentStatus: payment.status });
+      }
+      case "initiate-online-payment": {
+        const bill = await repos.generateOrGetBillTransaction(
+          scope,
+          body.orderId,
+          actor,
+        );
+        if (bill.status === "paid") {
+          return NextResponse.json(
+            {
+              error: "This bill has already been paid.",
+              code: "BILL_ALREADY_PAID",
+            },
+            { status: 409 },
+          );
+        }
+
+        const outstandingPaise = Math.max(
+          0,
+          bill.finalPayablePaise - (bill.paidAmountPaise ?? 0),
+        );
+        if (outstandingPaise <= 0) {
+          return NextResponse.json(
+            {
+              error: "No outstanding balance remains on this bill.",
+              code: "NO_BALANCE_DUE",
+            },
+            { status: 409 },
+          );
+        }
+
+        const cleanDigits = (body.whatsappNumber ?? "").replace(/\D/g, "");
+        if (body.delivery === "whatsapp" && cleanDigits.length !== 10) {
+          return NextResponse.json(
+            {
+              error: "Enter a valid 10-digit WhatsApp number (+91).",
+              code: "INVALID_WHATSAPP_NUMBER",
+            },
+            { status: 400 },
+          );
+        }
+
+        if (!getCashfreeConfig().isConfigured) {
+          return NextResponse.json(
+            {
+              error:
+                "Cashfree payment gateway is not configured on this server.",
+              code: "CASHFREE_NOT_CONFIGURED",
+            },
+            { status: 503 },
+          );
+        }
+
+        const nowMs = Date.now();
+        const expiresAtMs = nowMs + 30 * 60 * 1000;
+        const paymentId = `pay_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const idempotencyKey =
+          body.idempotencyKey ??
+          `idem_online_${bill.id}_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+
+        const origin = new URL(request.url).origin;
+        const notifyUrl = origin.startsWith("https://")
+          ? `${origin}/api/payments/cashfree/webhook`
+          : undefined;
+
+        const cfLink = await createCashfreePaymentLink({
+          paymentId,
+          billId: bill.id,
+          sessionId: bill.sessionId,
+          amountPaise: outstandingPaise,
+          idempotencyKey,
+          customerPhone:
+            cleanDigits.length === 10 ? `91${cleanDigits}` : "9999999999",
+          notifyUrl,
+          expiresAtMs,
+        });
+
+        const upiUri = cfLink.linkQrcode || cfLink.linkUrl;
+        const { bill: updatedBill, payment } =
+          await repos.recordIdempotentPaymentTransaction(
+            scope,
+            {
+              billId: bill.id,
+              paymentId,
+              idempotencyKey,
+              method: "upi",
+              processedByStaffId: guard.session.staffId,
+              amountPaise: outstandingPaise,
+              paymentStatus: "pending",
+              providerReference: cfLink.cfLinkId,
+              paymentUrl: cfLink.linkUrl,
+              upiUri,
+              expiresAt: expiresAtMs,
+            },
+            nowMs,
+          );
+
+        const state = await loadFirestoreReceptionState(repos, scope);
+        return NextResponse.json({
+          state,
+          billId: updatedBill.id,
+          paymentId: payment.id,
+          paymentStatus: payment.status,
+          amountPaise: payment.amountPaise,
+          upiUri: payment.upiUri ?? upiUri,
+          paymentUrl: payment.paymentUrl ?? cfLink.linkUrl,
+          expiresAt: payment.expiresAt ?? expiresAtMs,
+        });
+      }
+      case "verify-online-payment": {
+        const payment = await repos.getBillPaymentById(
+          scope,
+          body.billId,
+          body.paymentId,
+        );
+        if (!payment) {
+          return NextResponse.json(
+            { error: "Payment record not found.", code: "PAYMENT_NOT_FOUND" },
+            { status: 404 },
+          );
+        }
+
+        if (payment.status === "pending") {
+          const cfStatus = await fetchCashfreePaymentLinkStatus(payment.id);
+          if (cfStatus.mappedStatus !== "pending") {
+            const { bill: updatedBill, payment: updatedPayment } =
+              await repos.recordIdempotentPaymentTransaction(scope, {
+                billId: payment.billId,
+                paymentId: payment.id,
+                idempotencyKey: payment.idempotencyKey,
+                providerReference: cfStatus.cfLinkId,
+                method: payment.method,
+                processedByStaffId: guard.session.staffId,
+                amountPaise: payment.amountPaise,
+                paymentStatus: cfStatus.mappedStatus,
+                verification:
+                  cfStatus.mappedStatus === "succeeded"
+                    ? {
+                        kind: "provider_api_verified",
+                        providerReference: cfStatus.cfLinkId,
+                      }
+                    : undefined,
+              });
+
+            if (updatedBill.status === "paid" && updatedBill.sessionId) {
+              try {
+                await repos.closeSessionAndInvalidateCustomer(
+                  scope,
+                  updatedBill.sessionId,
+                  Date.now(),
+                  actor,
+                );
+              } catch (err) {
+                if (
+                  !(
+                    err instanceof RepositoryError &&
+                    err.code === "SESSION_ALREADY_CLOSED"
+                  )
+                ) {
+                  throw err;
+                }
+              }
+            }
+
+            const state = await loadFirestoreReceptionState(repos, scope);
+            return NextResponse.json({
+              state,
+              paymentStatus: updatedPayment.status,
+              billStatus: updatedBill.status,
+            });
+          }
+        }
+
+        const state = await loadFirestoreReceptionState(repos, scope);
+        return NextResponse.json({
+          state,
+          paymentStatus: payment.status,
+        });
       }
       case "request-staff-assistance":
       case "resolve-staff-assistance": {
@@ -218,6 +420,12 @@ export async function POST(request: Request) {
     const state = await loadFirestoreReceptionState(repos, scope);
     return NextResponse.json({ state });
   } catch (err) {
+    if (err instanceof CashfreeGatewayError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code },
+        { status: err.statusCode },
+      );
+    }
     if (err instanceof RepositoryError) {
       return NextResponse.json(
         { error: err.message, code: err.code },
@@ -226,7 +434,7 @@ export async function POST(request: Request) {
     }
     console.error(
       "[api/reception/tables/action] POST failed:",
-      err instanceof Error ? err.name : "UnknownError",
+      err instanceof Error ? `${err.name}: ${err.message}` : "UnknownError",
     );
     return NextResponse.json(
       { error: "Unable to process reception action." },
