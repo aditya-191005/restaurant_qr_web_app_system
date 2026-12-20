@@ -49,6 +49,10 @@ export async function POST(request: Request) {
         { status: err.statusCode },
       );
     }
+    console.error(
+      "[api/reception/tables/split] POST failed:",
+      err instanceof Error ? `${err.name}: ${err.message}` : "UnknownError",
+    );
     return NextResponse.json(
       { error: "Unable to split combined group." },
       { status: 500 },

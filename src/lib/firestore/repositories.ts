@@ -2668,7 +2668,8 @@ export class MiseRepositories {
     if (expiredIds.length === 0) return 0;
 
     return this.db.runTransaction(async (tx) => {
-      let cleaned = 0;
+      // Phase 1: Read all candidate groups before any writes
+      const validGroups: Array<{ path: string; group: CombinedGroupDoc }> = [];
       for (const gid of expiredIds) {
         const gPath = combinedGroupDocPath(
           scope.restaurantId,
@@ -2687,25 +2688,45 @@ export class MiseRepositories {
         ) {
           continue;
         }
+        validGroups.push({ path: gPath, group });
+      }
 
+      if (validGroups.length === 0) return 0;
+
+      // Phase 2: Read all member tables before any writes
+      const tablesToRelease: Array<{
+        path: string;
+        table: TableDoc;
+      }> = [];
+      const seenTablePaths = new Set<string>();
+      for (const { group } of validGroups) {
         for (const tid of group.tableIds) {
           const tPath = tableDocPath(scope.restaurantId, scope.branchId, tid);
+          if (seenTablePaths.has(tPath)) continue;
+          seenTablePaths.add(tPath);
           const rawTable = await tx.getDoc<unknown>(tPath);
           if (rawTable) {
             const t = tableDocSchema.parse(rawTable);
             if (t.combinedGroupId === group.id) {
-              await tx.setDoc(tPath, {
-                ...t,
-                combinedGroupId: undefined,
-                updatedAt: now,
-              });
+              tablesToRelease.push({ path: tPath, table: t });
             }
           }
         }
-        await tx.deleteDoc(gPath);
-        cleaned += 1;
       }
-      return cleaned;
+
+      // Phase 3: Execute all writes after all reads
+      for (const { path: tPath, table: t } of tablesToRelease) {
+        await tx.setDoc(tPath, {
+          ...t,
+          combinedGroupId: undefined,
+          updatedAt: now,
+        });
+      }
+      for (const { path: gPath } of validGroups) {
+        await tx.deleteDoc(gPath);
+      }
+
+      return validGroups.length;
     });
   }
 
@@ -3191,19 +3212,27 @@ export class MiseRepositories {
         );
       }
 
+      // Read all member tables before executing any transaction writes
+      const tablesToRelease: Array<{ path: string; table: TableDoc }> = [];
       for (const tid of group.tableIds) {
         const tPath = tableDocPath(scope.restaurantId, scope.branchId, tid);
         const rawTable = await tx.getDoc<unknown>(tPath);
         if (rawTable) {
-          const t = tableDocSchema.parse(rawTable);
-          await tx.setDoc(tPath, {
-            ...t,
-            combinedGroupId: undefined,
-            status: "available",
-            activeSessionId: undefined,
-            updatedAt: now,
+          tablesToRelease.push({
+            path: tPath,
+            table: tableDocSchema.parse(rawTable),
           });
         }
+      }
+
+      for (const { path: tPath, table: t } of tablesToRelease) {
+        await tx.setDoc(tPath, {
+          ...t,
+          combinedGroupId: undefined,
+          status: "available",
+          activeSessionId: undefined,
+          updatedAt: now,
+        });
       }
 
       await tx.deleteDoc(gPath);
