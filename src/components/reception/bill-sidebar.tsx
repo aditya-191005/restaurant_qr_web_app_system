@@ -230,10 +230,10 @@ export function BillSidebar({
       : (availableMenuItems[0]?.id ?? "");
 
   const paidAmount = activeOrder?.paidAmount ?? 0;
-  const remainingAmount =
-    activeOrder?.remainingAmount !== undefined
-      ? activeOrder.remainingAmount
-      : Math.max(0, totals.finalTotal - paidAmount);
+  const remainingAmount = Math.max(
+    0,
+    Number((totals.finalTotal - paidAmount).toFixed(2)),
+  );
 
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
