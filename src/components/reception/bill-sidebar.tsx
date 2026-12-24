@@ -19,7 +19,11 @@ import { AnimatePresence, motion } from "motion/react";
 import { QRCodeSVG } from "qrcode.react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatINR } from "@/lib/currency";
-import { computeOrderTotals } from "@/lib/reception/domain";
+import {
+  computeOrderTotals,
+  getTargetSessionOrders,
+  mergeSessionOrderItems,
+} from "@/lib/reception/domain";
 import { cn } from "@/lib/cn";
 import { EASE_OUT_EXPO } from "@/lib/motion";
 import type { ReceptionState } from "@/lib/reception/types";
@@ -121,10 +125,19 @@ export function BillSidebar({
       ? state.tables.find((t) => t.id === target.id)
       : undefined;
 
+  const sessionOrders = useMemo(
+    () => (target ? getTargetSessionOrders(state, target) : []),
+    [state, target],
+  );
   const activeOrderId = group ? group.activeOrderId : table?.activeOrderId;
-  const activeOrder = activeOrderId
-    ? state.orders.find((o) => o.id === activeOrderId)
-    : undefined;
+  const activeOrder =
+    (activeOrderId
+      ? sessionOrders.find((o) => o.id === activeOrderId)
+      : undefined) ?? sessionOrders[0];
+  const combinedItems = useMemo(
+    () => mergeSessionOrderItems(sessionOrders),
+    [sessionOrders],
+  );
 
   const activePending = useMemo(() => {
     if (!activeOrder || activeOrder.paid) return null;
@@ -200,7 +213,7 @@ export function BillSidebar({
   const title = group ? group.label : table!.number;
 
   const totals = activeOrder
-    ? computeOrderTotals(activeOrder)
+    ? computeOrderTotals({ ...activeOrder, items: combinedItems })
     : {
         subtotal: 0,
         taxRate: 0.085,
@@ -311,9 +324,11 @@ export function BillSidebar({
                 </h2>
               </div>
               <p className="mt-0.5 text-xs text-muted">
-                {activeOrder
-                  ? `Order ${activeOrder.orderNumber}`
-                  : "Active Bill"}
+                {sessionOrders.length > 1
+                  ? `${sessionOrders.length} Orders (${sessionOrders.map((o) => o.orderNumber).join(", ")})`
+                  : activeOrder
+                    ? `Order ${activeOrder.orderNumber}`
+                    : "Active Bill"}
               </p>
               {isGroup && memberTables.length > 0 ? (
                 <div className="mt-2 flex flex-wrap gap-1.5">
@@ -358,7 +373,7 @@ export function BillSidebar({
                   </span>
                 </div>
 
-                {activeOrder.items.length === 0 ? (
+                {combinedItems.length === 0 ? (
                   <p className="rounded-xl border border-border bg-card p-4 text-center text-xs text-muted">
                     No items in this order yet.
                   </p>
@@ -382,8 +397,8 @@ export function BillSidebar({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border/70">
-                        {activeOrder.items.map((item) => (
-                          <tr key={item.id}>
+                        {combinedItems.map((item) => (
+                          <tr key={`${item.name}-${item.price}`}>
                             <td className="px-3 py-2.5 font-medium text-ink">
                               {item.name}
                             </td>
@@ -982,8 +997,12 @@ export function BillSidebar({
         </div>
         {activeOrder ? (
           <div className="flex justify-between">
-            <span className="text-gray-600">Order:</span>
-            <span className="font-semibold">{activeOrder.orderNumber}</span>
+            <span className="text-gray-600">
+              {sessionOrders.length > 1 ? "Orders:" : "Order:"}
+            </span>
+            <span className="font-semibold">
+              {sessionOrders.map((o) => o.orderNumber).join(", ")}
+            </span>
           </div>
         ) : null}
         {activePending || activeOrder?.billId ? (
@@ -1000,7 +1019,7 @@ export function BillSidebar({
         </div>
       </div>
 
-      {activeOrder && activeOrder.items.length > 0 ? (
+      {combinedItems.length > 0 ? (
         <table className="mt-3 w-full border-collapse text-xs">
           <thead>
             <tr className="border-b border-gray-300 text-left text-[11px] text-gray-600">
@@ -1011,8 +1030,8 @@ export function BillSidebar({
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-200">
-            {activeOrder.items.map((item) => (
-              <tr key={item.id}>
+            {combinedItems.map((item) => (
+              <tr key={`print-${item.name}-${item.price}`}>
                 <td className="py-1.5 pr-2 font-medium">{item.name}</td>
                 <td className="py-1.5 text-right tabular-nums">{item.qty}</td>
                 <td className="py-1.5 text-right tabular-nums">

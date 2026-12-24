@@ -1540,6 +1540,77 @@ export function computeOrderTotals(order: ReceptionOrder): {
 }
 
 /**
+ * Returns all unpaid orders belonging to the target table or combined group's
+ * current active dining session, sorted chronologically.
+ */
+export function getTargetSessionOrders(
+  state: ReceptionState,
+  target: { type: "table" | "group"; id: string },
+): ReceptionOrder[] {
+  const isGroup = target.type === "group";
+  const group = isGroup
+    ? state.combinedGroups.find((g) => g.id === target.id)
+    : undefined;
+  const table = !isGroup
+    ? state.tables.find((t) => t.id === target.id)
+    : undefined;
+
+  if (!group && !table) return [];
+
+  const activeSessionId = group
+    ? group.activeSessionId
+    : table!.activeSessionId;
+  const activeOrderId = group ? group.activeOrderId : table!.activeOrderId;
+
+  let matched: ReceptionOrder[];
+  if (activeSessionId) {
+    matched = state.orders.filter(
+      (o) => o.sessionId === activeSessionId && !o.paid,
+    );
+    if (matched.length === 0) {
+      matched = state.orders.filter((o) => o.sessionId === activeSessionId);
+    }
+  } else {
+    const memberIds = group ? new Set(group.tableIds) : null;
+    matched = state.orders.filter((o) => {
+      if (o.paid) return false;
+      if (activeOrderId && o.id === activeOrderId) return true;
+      if (isGroup) {
+        return (
+          o.combinedGroupId === group!.id ||
+          (o.tableId !== undefined && memberIds!.has(o.tableId))
+        );
+      }
+      return o.tableId === table!.id;
+    });
+  }
+
+  return [...matched].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/**
+ * Combines items across multiple session orders, merging quantities for
+ * identical item names with the same unit rate.
+ */
+export function mergeSessionOrderItems(
+  orders: ReceptionOrder[],
+): ReceptionOrder["items"] {
+  const merged = new Map<string, ReceptionOrder["items"][number]>();
+  for (const order of orders) {
+    for (const item of order.items) {
+      const key = `${item.name}\u0000${item.price}`;
+      const existing = merged.get(key);
+      if (existing) {
+        existing.qty += item.qty;
+      } else {
+        merged.set(key, { ...item });
+      }
+    }
+  }
+  return Array.from(merged.values());
+}
+
+/**
  * Removes an item from an unpaid order (where permitted).
  */
 export function removeOrderItem(

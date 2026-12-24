@@ -555,3 +555,94 @@ test("Admin listAdminOrders & getAdminOrderDetail: accurate summary counts, pagi
   assert.equal("upiUri" in detail.payments[0], false);
   assert.equal(detail.sessionOrders.length, 2);
 });
+
+test("generateOrGetBillTransaction aggregates ALL unpaid orders in a session and syncs newly added orders", async () => {
+  const adapter = createInMemoryFirestoreAdapter();
+  await seedPendingBillAndOrder(adapter);
+  const repos = new MiseRepositories(adapter);
+
+  // Give ord-cf-1 actual items matching its 50_000 subtotal
+  await adapter.setDoc(orderDocPath("restro", "main", "ord-cf-1"), {
+    id: "ord-cf-1",
+    restaurantId: "restro",
+    branchId: "main",
+    orderNumber: "#5001",
+    sessionId: "sess-cf-1",
+    tableId: "t-1",
+    tableLabel: "Table 1",
+    items: [
+      {
+        id: "oi-1",
+        menuItemId: "DISH-0",
+        name: "Paneer Lababdar",
+        qty: 2,
+        pricePaise: 25_000,
+      },
+    ],
+    status: "preparing",
+    kitchenStatus: "preparing",
+    createdAt: 1_700_000_000_000,
+    paid: false,
+  });
+
+  // Add a second order in the same session (sess-cf-1)
+  await adapter.setDoc(orderDocPath("restro", "main", "ord-cf-second"), {
+    id: "ord-cf-second",
+    restaurantId: "restro",
+    branchId: "main",
+    orderNumber: "#5002",
+    sessionId: "sess-cf-1",
+    tableId: "TBL-1",
+    tableLabel: "T-01",
+    items: [
+      {
+        id: "oi-2",
+        menuItemId: "DISH-1",
+        name: "Butter Chicken",
+        qty: 1,
+        pricePaise: 25_000,
+      },
+      {
+        id: "oi-3",
+        menuItemId: "DISH-2",
+        name: "Garlic Naan",
+        qty: 2,
+        pricePaise: 5_000,
+      },
+    ],
+    status: "queued",
+    kitchenStatus: "queued",
+    createdAt: 1_700_000_010_000,
+    paid: false,
+  });
+
+  // Generating bill from first order includes BOTH orders (50_000 + 35_000 = 85_000 + 5% tax = 89_250)
+  const syncedBill = await repos.generateOrGetBillTransaction(
+    SCOPE,
+    "ord-cf-1",
+    { staffId: "STF-1002", role: "reception" },
+  );
+  assert.deepEqual(syncedBill.orderIds, ["ord-cf-1", "ord-cf-second"]);
+  assert.equal(syncedBill.originalSubtotalPaise, 85_000);
+  assert.equal(syncedBill.finalPayablePaise, 89_250);
+
+  // Settling marks all orders in the session as paid
+  const settled = await repos.recordIdempotentPaymentTransaction(SCOPE, {
+    billId: syncedBill.id,
+    paymentId: "pay-multi-1",
+    idempotencyKey: "idem_multi_0001",
+    method: "cash",
+    processedByStaffId: "STF-1002",
+    paymentStatus: "succeeded",
+  });
+  assert.equal(settled.bill.status, "paid");
+
+  const ord1 = await adapter.getDoc<OrderDoc>(
+    orderDocPath("restro", "main", "ord-cf-1"),
+  );
+  const ord2 = await adapter.getDoc<OrderDoc>(
+    orderDocPath("restro", "main", "ord-cf-second"),
+  );
+  assert.equal(ord1?.paid, true);
+  assert.equal(ord2?.paid, true);
+});

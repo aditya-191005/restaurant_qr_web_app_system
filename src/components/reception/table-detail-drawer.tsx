@@ -20,6 +20,8 @@ import { formatINR } from "@/lib/currency";
 import {
   computeOrderTotals,
   getBlockingBillForRelease,
+  getTargetSessionOrders,
+  mergeSessionOrderItems,
   validateSplitGroup,
 } from "@/lib/reception/domain";
 import { cn } from "@/lib/cn";
@@ -129,13 +131,22 @@ export function TableDetailDrawer({
   );
   const statusMeta = RECEPTION_TABLE_VISUAL_META[visualStatus];
 
+  const sessionOrders = getTargetSessionOrders(state, selectedTarget);
   const activeOrderId = group ? group.activeOrderId : table!.activeOrderId;
-  const activeOrder = activeOrderId
-    ? state.orders.find((o) => o.id === activeOrderId)
-    : undefined;
+  const activeOrder =
+    (activeOrderId
+      ? sessionOrders.find((o) => o.id === activeOrderId)
+      : undefined) ?? sessionOrders[0];
+  const combinedSessionItems =
+    sessionOrders.length > 1
+      ? mergeSessionOrderItems(sessionOrders)
+      : activeOrder?.items ?? [];
   const activeOrderTotals = activeOrder
-    ? computeOrderTotals(activeOrder)
+    ? computeOrderTotals({ ...activeOrder, items: combinedSessionItems })
     : null;
+  const qrSourceTable = isGroup
+    ? memberTables.find((m) => Boolean(m.qrCodeId)) ?? memberTables[0]
+    : table;
   const blockingBill = getBlockingBillForRelease(
     state,
     selectedTarget.type,
@@ -227,11 +238,11 @@ export function TableDetailDrawer({
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-2">
-              {!isGroup && table ? (
+              {qrSourceTable?.qrCodeId ? (
                 <TableQrHeaderPopover
-                  key={table.id}
-                  qrCodeId={table.qrCodeId}
-                  tableNumber={table.number}
+                  key={qrSourceTable.id}
+                  qrCodeId={qrSourceTable.qrCodeId}
+                  tableNumber={isGroup ? title : qrSourceTable.number}
                 />
               ) : null}
               <button

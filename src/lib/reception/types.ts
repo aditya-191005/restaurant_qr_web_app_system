@@ -42,6 +42,7 @@ export interface RestaurantTable {
   guestName?: string;
   partySize?: number;
   reservationId?: string;
+  activeSessionId?: string;
   activeOrderId?: string;
   combinedGroupId?: string;
   isActive?: boolean;
@@ -66,6 +67,7 @@ export interface CombinedTableGroup {
   guestName?: string;
   partySize?: number;
   reservationId?: string;
+  activeSessionId?: string;
   activeOrderId?: string;
   waiterCallRequested?: boolean;
   waiterCallAt?: number;
@@ -88,6 +90,7 @@ export type KitchenTicketStatus = "queued" | "preparing" | "ready";
 export interface ReceptionOrder {
   id: string;
   orderNumber: string;
+  sessionId?: string;
   type: OrderType;
   floorId?: FloorId;
   tableId?: string;

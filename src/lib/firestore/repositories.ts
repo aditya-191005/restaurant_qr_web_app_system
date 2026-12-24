@@ -3399,39 +3399,57 @@ export class MiseRepositories {
             "Cannot add items to a paid order.",
           );
         }
+        const [rawSessionOrders, rawExistingBills] = await Promise.all([
+          tx.queryCollection<unknown>(
+            ordersCollectionPath(scope.restaurantId, scope.branchId),
+            [{ field: "sessionId", op: "==", value: session.id }],
+          ),
+          tx.queryCollection<unknown>(
+            billsCollectionPath(scope.restaurantId, scope.branchId),
+            [{ field: "sessionId", op: "==", value: session.id }],
+          ),
+        ]);
+
         nextOrder = orderDocSchema.parse({
           ...existingOrder,
           items: [...existingOrder.items, snapshot],
           status: "queued",
           kitchenStatus: "queued",
         });
+
+        const unpaidSessionOrders = rawSessionOrders
+          .map((r) => orderDocSchema.parse(r))
+          .filter((o) => o.status !== "cancelled" && !o.paid)
+          .map((o) => (o.id === nextOrder.id ? nextOrder : o))
+          .sort((a, b) => a.createdAt - b.createdAt);
+        const allOrderIds = unpaidSessionOrders.map((o) => o.id);
+        const newSubtotal = unpaidSessionOrders.reduce(
+          (sum, ord) =>
+            sum +
+            ord.items.reduce((s, it) => s + it.pricePaise * it.qty, 0),
+          0,
+        );
+
         await tx.setDoc(oPath, nextOrder);
 
-        // Keep any existing unpaid bill synchronized with updated order subtotal
-        const existingBills = (
-          await tx.queryCollection<unknown>(
-            billsCollectionPath(scope.restaurantId, scope.branchId),
-            [{ field: "orderId", op: "==", value: nextOrder.id }],
-          )
-        ).map((r) => billDocSchema.parse(r));
+        // Keep any existing unpaid bill synchronized with all unpaid session orders
+        const existingBills = rawExistingBills.map((r) =>
+          billDocSchema.parse(r),
+        );
         for (const bill of existingBills) {
           if (bill.status !== "paid") {
-            const newSubtotal = nextOrder.items.reduce(
-              (sum, it) => sum + it.pricePaise * it.qty,
-              0,
-            );
+            const nextDiscount =
+              bill.discountPaise < newSubtotal ? bill.discountPaise : 0;
             const { taxPaise, finalPayablePaise } = calculateFinalPayablePaise({
               originalSubtotalPaise: newSubtotal,
               taxBps: bill.taxBps,
-              discountPaise:
-                bill.discountPaise < newSubtotal ? bill.discountPaise : 0,
+              discountPaise: nextDiscount,
             });
-            const nextDiscount =
-              bill.discountPaise < newSubtotal ? bill.discountPaise : 0;
             await tx.setDoc(
               billDocPath(scope.restaurantId, scope.branchId, bill.id),
               billDocSchema.parse({
                 ...bill,
+                orderIds: allOrderIds,
                 originalSubtotalPaise: newSubtotal,
                 taxPaise,
                 discountPaise: nextDiscount,
@@ -3634,38 +3652,105 @@ export class MiseRepositories {
       const order = orderDocSchema.parse(rawOrder);
       assertTenantScope(scope, order);
 
-      const existingBills = (
-        await tx.queryCollection<unknown>(
+      const [rawSessionOrders, rawSessionBills, rawBranch] = await Promise.all([
+        tx.queryCollection<unknown>(
+          ordersCollectionPath(scope.restaurantId, scope.branchId),
+          [{ field: "sessionId", op: "==", value: order.sessionId }],
+        ),
+        tx.queryCollection<unknown>(
           billsCollectionPath(scope.restaurantId, scope.branchId),
-          [{ field: "orderId", op: "==", value: order.id }],
-        )
-      ).map((r) => billDocSchema.parse(r));
-      if (existingBills.length > 0) {
-        return existingBills[0];
+          [{ field: "sessionId", op: "==", value: order.sessionId }],
+        ),
+        tx.getDoc<unknown>(branchDocPath(scope.restaurantId, scope.branchId)),
+      ]);
+
+      const sessionOrders = rawSessionOrders
+        .map((r) => orderDocSchema.parse(r))
+        .filter((o) => o.status !== "cancelled" && !o.paid)
+        .sort((a, b) => a.createdAt - b.createdAt);
+
+      const billableOrders =
+        sessionOrders.length > 0
+          ? sessionOrders
+          : order.status !== "cancelled" && !order.paid
+            ? [order]
+            : [];
+
+      const existingBills = rawSessionBills.map((r) => billDocSchema.parse(r));
+      const existingOpenBill = existingBills.find((b) => b.status !== "paid");
+      const existingPaidForOrder = existingBills.find(
+        (b) =>
+          b.status === "paid" &&
+          (b.orderId === order.id || (b.orderIds ?? []).includes(order.id)),
+      );
+
+      if (!existingOpenBill && existingPaidForOrder) {
+        return existingPaidForOrder;
       }
 
-      const rawBranch = await tx.getDoc<unknown>(
-        branchDocPath(scope.restaurantId, scope.branchId),
+      const targetOrders = billableOrders.length > 0 ? billableOrders : [order];
+      const allOrderIds = targetOrders.map((o) => o.id);
+      const originalSubtotalPaise = targetOrders.reduce(
+        (sum, ord) =>
+          sum +
+          ord.items.reduce((itemSum, it) => itemSum + it.pricePaise * it.qty, 0),
+        0,
       );
+
+      if (existingOpenBill) {
+        const prevOrderIds =
+          existingOpenBill.orderIds ?? [existingOpenBill.orderId];
+        const sameOrders =
+          prevOrderIds.length === allOrderIds.length &&
+          allOrderIds.every((id, idx) => prevOrderIds[idx] === id);
+        if (
+          sameOrders &&
+          existingOpenBill.originalSubtotalPaise === originalSubtotalPaise
+        ) {
+          return existingOpenBill;
+        }
+
+        const nextDiscount =
+          existingOpenBill.discountPaise < originalSubtotalPaise
+            ? existingOpenBill.discountPaise
+            : 0;
+        const { taxPaise, finalPayablePaise } = calculateFinalPayablePaise({
+          originalSubtotalPaise,
+          taxBps: existingOpenBill.taxBps,
+          discountPaise: nextDiscount,
+        });
+        const syncedBill = billDocSchema.parse({
+          ...existingOpenBill,
+          orderIds: allOrderIds,
+          originalSubtotalPaise,
+          taxPaise,
+          discountPaise: nextDiscount,
+          finalPayablePaise,
+          updatedAt: now,
+        });
+        await tx.setDoc(
+          billDocPath(scope.restaurantId, scope.branchId, syncedBill.id),
+          syncedBill,
+        );
+        return syncedBill;
+      }
+
+      const primaryOrder = targetOrders[0];
       const taxBps = rawBranch
         ? branchDocSchema.parse(rawBranch).defaultTaxBps
         : 500;
-      const originalSubtotalPaise = order.items.reduce(
-        (sum, it) => sum + it.pricePaise * it.qty,
-        0,
-      );
       const taxPaise = calculateTaxPaise(originalSubtotalPaise, taxBps);
       const finalPayablePaise = originalSubtotalPaise + taxPaise;
 
       const bill = billDocSchema.parse({
-        id: `bill_${order.id}`,
+        id: `bill_${primaryOrder.id}`,
         restaurantId: scope.restaurantId,
         branchId: scope.branchId,
-        orderId: order.id,
-        orderIds: [order.id],
+        orderId: primaryOrder.id,
+        orderIds: allOrderIds,
         sessionId: order.sessionId,
-        tableId: order.tableId,
-        combinedGroupId: order.combinedGroupId,
+        tableId: primaryOrder.tableId,
+        combinedGroupId: primaryOrder.combinedGroupId,
         originalSubtotalPaise,
         taxBps,
         taxPaise,
@@ -3691,8 +3776,8 @@ export class MiseRepositories {
         action: "bill.generate",
         targetCollection: "bills",
         targetId: bill.id,
-        summary: `Generated bill ${bill.id} for order ${order.orderNumber}`,
-        metadata: { finalPayablePaise },
+        summary: `Generated bill ${bill.id} for session ${order.sessionId} (${allOrderIds.length} order(s))`,
+        metadata: { finalPayablePaise, orderIds: allOrderIds },
         createdAt: now,
       });
       await tx.setDoc(

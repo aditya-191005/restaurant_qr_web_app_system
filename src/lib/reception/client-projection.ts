@@ -40,7 +40,17 @@ export function projectReceptionStateFromSnapshot(
   now: number = Date.now(),
 ): ReceptionState {
   const sessionsById = new Map(snapshot.sessions.map((s) => [s.id, s]));
-  const billsByOrderId = new Map(snapshot.bills.map((b) => [b.orderId, b]));
+  const billsByOrderId = new Map<string, BillDoc>();
+  const billsBySessionId = new Map<string, BillDoc>();
+  for (const b of snapshot.bills) {
+    billsByOrderId.set(b.orderId, b);
+    for (const oid of b.orderIds ?? []) {
+      billsByOrderId.set(oid, b);
+    }
+    if (b.status !== "paid" || !billsBySessionId.has(b.sessionId)) {
+      billsBySessionId.set(b.sessionId, b);
+    }
+  }
   const pendingPaymentByBillId = new Map<string, PaymentDoc>();
   for (const p of snapshot.pendingPayments ?? []) {
     if (!pendingPaymentByBillId.has(p.billId)) {
@@ -74,6 +84,7 @@ export function projectReceptionStateFromSnapshot(
       capacity: t.capacity,
       status: t.status,
       seatedAt: sess?.openedAt,
+      activeSessionId: t.activeSessionId,
       activeOrderId: sess?.activeOrderId,
       combinedGroupId: t.combinedGroupId,
       isActive: t.isActive,
@@ -109,6 +120,7 @@ export function projectReceptionStateFromSnapshot(
         isTemporary: g.isTemporary,
         expiresAt: g.expiresAt,
         seatedAt: sess?.openedAt,
+        activeSessionId: g.activeSessionId,
         activeOrderId: sess?.activeOrderId,
         waiterCallRequested,
         waiterCallAt: sess?.assistanceRequestedAt,
@@ -122,7 +134,7 @@ export function projectReceptionStateFromSnapshot(
   const groupFloorMap = new Map(combinedGroups.map((g) => [g.id, g.floorId]));
 
   const orders: ReceptionOrder[] = snapshot.orders.map((o) => {
-    const bill = billsByOrderId.get(o.id);
+    const bill = billsByOrderId.get(o.id) ?? billsBySessionId.get(o.sessionId);
     const pending = bill ? pendingPaymentByBillId.get(bill.id) : undefined;
     const subtotalPaise = o.items.reduce(
       (sum, it) => sum + it.pricePaise * it.qty,
@@ -138,6 +150,7 @@ export function projectReceptionStateFromSnapshot(
     return {
       id: o.id,
       orderNumber: o.orderNumber,
+      sessionId: o.sessionId,
       type: "dine-in",
       floorId: o.tableId
         ? tableFloorMap.get(o.tableId)
