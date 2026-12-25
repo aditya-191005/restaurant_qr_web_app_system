@@ -13,6 +13,7 @@ import {
   QrCode,
   Receipt,
   RefreshCw,
+  Search,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
@@ -83,6 +84,9 @@ export function BillSidebar({
   onVerifyOnlinePayment,
 }: BillSidebarProps) {
   const [selectedMenuItemId, setSelectedMenuItemId] = useState("");
+  const [itemSearch, setItemSearch] = useState("");
+  const [itemDropdownOpen, setItemDropdownOpen] = useState(false);
+  const itemPickerRef = useRef<HTMLDivElement | null>(null);
   const [itemQty, setItemQty] = useState("1");
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [discountDraft, setDiscountDraft] = useState<{
@@ -196,6 +200,20 @@ export function BillSidebar({
     };
   }, [activePending, activeOrder?.paid, onVerifyOnlinePayment]);
 
+  useEffect(() => {
+    if (!itemDropdownOpen) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (
+        itemPickerRef.current &&
+        !itemPickerRef.current.contains(event.target as Node)
+      ) {
+        setItemDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, [itemDropdownOpen]);
+
   const persistedDiscount = activeOrder?.discountAmount ?? 0;
   const activeOrderKey = activeOrder?.id ?? "";
   const discountInput =
@@ -223,11 +241,16 @@ export function BillSidebar({
       };
 
   const availableMenuItems = state.menuItems.filter((m) => m.isAvailable);
-  const activeMenuItemId =
-    selectedMenuItemId &&
-    availableMenuItems.some((m) => m.id === selectedMenuItemId)
-      ? selectedMenuItemId
-      : (availableMenuItems[0]?.id ?? "");
+  const trimmedItemSearch = itemSearch.trim().toLowerCase();
+  const filteredMenuItems =
+    trimmedItemSearch === ""
+      ? availableMenuItems
+      : availableMenuItems.filter((m) =>
+          m.name.toLowerCase().includes(trimmedItemSearch),
+        );
+  const selectedMenuItem = selectedMenuItemId
+    ? availableMenuItems.find((m) => m.id === selectedMenuItemId)
+    : undefined;
 
   const paidAmount = activeOrder?.paidAmount ?? 0;
   const remainingAmount = Math.max(
@@ -237,17 +260,19 @@ export function BillSidebar({
 
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
-    const picked = availableMenuItems.find((m) => m.id === activeMenuItemId);
-    if (!picked) return;
+    if (!selectedMenuItem) return;
     const ok = await onAddOrderItem({
       targetType: target.type,
       targetId: target.id,
-      menuItemId: picked.id,
-      itemName: picked.name,
+      menuItemId: selectedMenuItem.id,
+      itemName: selectedMenuItem.name,
       qty: Number(itemQty) || 1,
     });
     if (ok) {
       setItemQty("1");
+      setSelectedMenuItemId("");
+      setItemSearch("");
+      setItemDropdownOpen(false);
     }
   };
 
@@ -444,18 +469,82 @@ export function BillSidebar({
                   </p>
                 ) : (
                   <div className="grid grid-cols-6 gap-2">
-                    <select
-                      aria-label="Select available menu dish"
-                      value={activeMenuItemId}
-                      onChange={(e) => setSelectedMenuItemId(e.target.value)}
-                      className="col-span-3 h-9 rounded-lg border border-border bg-bg px-2.5 text-xs text-ink focus:border-primary focus:outline-none"
-                    >
-                      {availableMenuItems.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name} — {formatINR(m.price)}
-                        </option>
-                      ))}
-                    </select>
+                    <div ref={itemPickerRef} className="relative col-span-3">
+                      <Search
+                        className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        role="combobox"
+                        aria-label="Search available menu dish"
+                        aria-expanded={itemDropdownOpen}
+                        aria-controls="bill-item-search-listbox"
+                        aria-autocomplete="list"
+                        autoComplete="off"
+                        value={itemSearch}
+                        onFocus={() => setItemDropdownOpen(true)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape" && itemDropdownOpen) {
+                            e.stopPropagation();
+                            setItemDropdownOpen(false);
+                          }
+                        }}
+                        onChange={(e) => {
+                          setItemSearch(e.target.value);
+                          setSelectedMenuItemId("");
+                          setItemDropdownOpen(true);
+                        }}
+                        placeholder="Search item..."
+                        className="h-9 w-full rounded-lg border border-border bg-bg pr-2.5 pl-8 text-xs text-ink placeholder:text-muted/65 focus:border-primary focus:outline-none"
+                      />
+                      {itemDropdownOpen ? (
+                        <ul
+                          id="bill-item-search-listbox"
+                          role="listbox"
+                          className="absolute right-0 left-0 z-30 mt-1 max-h-48 overflow-y-auto rounded-lg border border-border bg-card py-1 shadow-lg"
+                        >
+                          {filteredMenuItems.length === 0 ? (
+                            <li
+                              role="option"
+                              aria-selected="false"
+                              aria-disabled="true"
+                              className="cursor-not-allowed select-none px-3 py-2 text-xs text-muted"
+                            >
+                              Nothing
+                            </li>
+                          ) : (
+                            filteredMenuItems.map((m) => (
+                              <li
+                                key={m.id}
+                                role="option"
+                                aria-selected={selectedMenuItemId === m.id}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedMenuItemId(m.id);
+                                    setItemSearch(m.name);
+                                    setItemDropdownOpen(false);
+                                  }}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-bg",
+                                    selectedMenuItemId === m.id
+                                      ? "bg-primary/10 font-semibold text-primary"
+                                      : "text-ink",
+                                  )}
+                                >
+                                  <span className="truncate">{m.name}</span>
+                                  <span className="shrink-0 tabular-nums text-muted">
+                                    {formatINR(m.price)}
+                                  </span>
+                                </button>
+                              </li>
+                            ))
+                          )}
+                        </ul>
+                      ) : null}
+                    </div>
                     <input
                       type="number"
                       min={1}
@@ -467,7 +556,7 @@ export function BillSidebar({
                     />
                     <button
                       type="submit"
-                      disabled={isMutating}
+                      disabled={isMutating || !selectedMenuItem}
                       className="col-span-2 inline-flex h-9 items-center justify-center gap-1 rounded-lg bg-primary text-xs font-semibold text-white hover:bg-primary-hover disabled:opacity-60"
                     >
                       <Plus className="h-3.5 w-3.5" />
